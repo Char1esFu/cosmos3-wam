@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from lerobot.datasets import LeRobotDatasetMetadata
 
 from lerobot.configs import FeatureType, PreTrainedConfig
-from lerobot.envs import EnvConfig, env_to_policy_features
 from lerobot.lerobot_types import PolicyAction
 from lerobot.processor import (
     PolicyProcessorPipeline,
@@ -256,7 +255,6 @@ def has_peft_adapter_config(
 def make_policy(
     cfg: PreTrainedConfig,
     ds_meta: LeRobotDatasetMetadata | None = None,
-    env_cfg: EnvConfig | None = None,
     rename_map: dict[str, str] | None = None,
     defer_weight_load: bool = False,
     pretrained_path: str | Path | None = None,
@@ -296,8 +294,8 @@ def make_policy(
         NotImplementedError: If attempting to use an unsupported policy-backend combination
             (e.g., VQBeT with 'mps').
     """
-    if bool(ds_meta) == bool(env_cfg):
-        raise ValueError("Either one of a dataset metadata or a sim env must be provided.")
+    if ds_meta is None:
+        raise ValueError("A dataset metadata must be provided.")
 
     # NOTE: Currently, if you try to run vqbet with mps backend, you'll get this error.
     # TODO(aliberts, rcadene): Implement a check_backend_compatibility in policies?
@@ -320,18 +318,7 @@ def make_policy(
         cfg.pretrained_path = Path(pretrained_path)
 
     kwargs: dict[str, Any] = {}
-    if ds_meta is not None:
-        features = dataset_to_policy_features(ds_meta.features)
-    else:
-        if not cfg.pretrained_path:
-            logging.warning(
-                "You are instantiating a policy from scratch and its features are parsed from an environment "
-                "rather than a dataset. Normalization modules inside the policy will have infinite values "
-                "by default without stats from a dataset."
-            )
-        if env_cfg is None:
-            raise ValueError("env_cfg cannot be None when ds_meta is not provided")
-        features = env_to_policy_features(env_cfg)
+    features = dataset_to_policy_features(ds_meta.features)
 
     if rename_map:
         features = rename_keys(features, rename_map)

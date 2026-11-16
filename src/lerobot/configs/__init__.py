@@ -17,7 +17,7 @@ Public API for lerobot configuration types and base config classes.
 
 NOTE: TrainPipelineConfig, EvalPipelineConfig, and TrainRLServerPipelineConfig
 are intentionally NOT re-exported here to avoid circular dependencies
-(they import lerobot.envs and lerobot.policies at module level).
+(they import lerobot.policies at module level).
 Import them directly: ``from lerobot.configs.train import TrainPipelineConfig``
 """
 

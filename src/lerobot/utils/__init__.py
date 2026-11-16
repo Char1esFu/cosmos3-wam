@@ -15,7 +15,7 @@
 """
 Public API for lightweight, base-dependency-only utilities.
 
-Heavy cross-cutting modules (train_utils, control_utils) have been moved
+Heavy cross-cutting modules (train_utils) have been moved
 to ``lerobot.common``. ``visualization_utils`` remains here but is
 intentionally NOT re-exported to avoid pulling in optional dependencies.
 """

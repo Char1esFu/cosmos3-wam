@@ -310,6 +310,8 @@ class Cosmos3VideoCanvasProcessorStep(ComplementaryDataProcessorStep):
     chunk_size: int
     temporal_compression: int = 4
     spatial_compression: int = 16
+    video_stride: int = 1
+    video_latent_frames: int | None = None
 
     def complementary_data(self, complementary_data):
         observation = self.transition.get(TransitionKey.OBSERVATION) or {}
@@ -319,13 +321,16 @@ class Cosmos3VideoCanvasProcessorStep(ComplementaryDataProcessorStep):
         canvas, (content_h, content_w) = self.fit_canvas(frames)
 
         batch_size, device = canvas.shape[0], canvas.device
-        num_latent_frames = 1 + self.chunk_size // self.temporal_compression
+        future = self.video_latent_frames
+        if future is None:
+            future = self.chunk_size // (self.temporal_compression * self.video_stride)
+        num_latent_frames = 1 + future
         grid = [
             num_latent_frames,
             content_h // self.spatial_compression,
             content_w // self.spatial_compression,
         ]
-        seconds_per_latent_frame = self.temporal_compression / self.fps
+        seconds_per_latent_frame = self.temporal_compression * self.video_stride / self.fps
         complementary_data["pixel_values_videos_gen"] = canvas.permute(0, 2, 1, 3, 4).float() / 127.5 - 1.0
         complementary_data["video_grid_thw_gen"] = torch.tensor(grid, device=device).expand(batch_size, 3)
         complementary_data["second_per_grid_ts_gen"] = torch.full(
@@ -406,6 +411,8 @@ class Cosmos3VideoCanvasProcessorStep(ComplementaryDataProcessorStep):
             "chunk_size": self.chunk_size,
             "temporal_compression": self.temporal_compression,
             "spatial_compression": self.spatial_compression,
+            "video_stride": self.video_stride,
+            "video_latent_frames": self.video_latent_frames,
         }
 
     def transform_features(
@@ -441,6 +448,9 @@ class Cosmos3PromptProcessorStep(ComplementaryDataProcessorStep):
     fps: float | None
     chunk_size: int
     use_state: bool
+    temporal_compression: int = 4
+    video_stride: int = 1
+    video_latent_frames: int | None = None
 
     def complementary_data(self, complementary_data):
         tasks = complementary_data.get("task")
@@ -464,7 +474,12 @@ class Cosmos3PromptProcessorStep(ComplementaryDataProcessorStep):
             return ""
         if not task.endswith((".", "!", "?")):
             task = f"{task}."
-        duration = (self.chunk_size + 1) / fps
+        # The prompt describes the clip: its frames are video_stride dataset frames apart.
+        future = self.video_latent_frames
+        if future is None:
+            future = self.chunk_size // (self.temporal_compression * self.video_stride)
+        fps = fps / self.video_stride
+        duration = (self.temporal_compression * future + 1) / fps
         rounded = round(duration)
         # The ratio name of a tier canvas, the reduced width and height of another canvas.
         ratios = [ratio for sizes in VIDEO_CANVAS_SIZES.values() for ratio, size in sizes.items()
@@ -482,7 +497,7 @@ class Cosmos3PromptProcessorStep(ComplementaryDataProcessorStep):
                 }
             ],
             "duration": f"{int(duration)}s",
-            "fps": float(int(fps)),
+            "fps": float(int(fps)) if float(fps).is_integer() else round(float(fps), 2),
             "resolution": {"H": canvas_h, "W": canvas_w},
             "aspect_ratio": aspect_ratio,
         }
@@ -494,6 +509,9 @@ class Cosmos3PromptProcessorStep(ComplementaryDataProcessorStep):
             "fps": self.fps,
             "chunk_size": self.chunk_size,
             "use_state": self.use_state,
+            "temporal_compression": self.temporal_compression,
+            "video_stride": self.video_stride,
+            "video_latent_frames": self.video_latent_frames,
         }
 
     def transform_features(
@@ -618,12 +636,17 @@ def make_cosmos3_pre_post_processors(
             chunk_size=config.chunk_size,
             temporal_compression=config.vae.scale_factor_temporal or 1,
             spatial_compression=config.vae.scale_factor_spatial or 1,
+            video_stride=config.video_stride,
+            video_latent_frames=config.video_latent_frames,
         ),
         Cosmos3PromptProcessorStep(
             view_description=config.view_description,
             fps=config.fps,
             chunk_size=config.chunk_size,
             use_state=config.use_state,
+            temporal_compression=config.vae.scale_factor_temporal or 1,
+            video_stride=config.video_stride,
+            video_latent_frames=config.video_latent_frames,
         ),
         Cosmos3TokenizerProcessorStep(
             tokenizer_name=config.tokenizer_name, cfg_dropout_rate=config.cfg_dropout_rate
@@ -668,12 +691,17 @@ def make_cosmos3_pre_post_processors_from_pretrained(
             "view_size": config.view_size,
             "fps": config.fps,
             "chunk_size": config.chunk_size,
+            "video_stride": config.video_stride,
+            "video_latent_frames": config.video_latent_frames,
         },
         "cosmos3_prompt_processor": {
             "view_description": config.view_description,
             "fps": config.fps,
             "chunk_size": config.chunk_size,
             "use_state": config.use_state,
+            "temporal_compression": config.vae.scale_factor_temporal or 1,
+            "video_stride": config.video_stride,
+            "video_latent_frames": config.video_latent_frames,
         },
         "cosmos3_tokenizer_processor": {"cfg_dropout_rate": config.cfg_dropout_rate},
     }

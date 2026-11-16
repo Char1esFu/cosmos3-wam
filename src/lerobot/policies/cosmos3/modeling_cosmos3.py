@@ -18,6 +18,7 @@ Cosmos3 jointly predicts future video frames and robot action chunks from robot
 observations and a language instruction.
 """
 
+import copy
 import itertools
 import logging
 import math
@@ -36,11 +37,13 @@ from lerobot.policies.checkpoint import SafetensorsCheckpoint
 from lerobot.policies.chunk import ChunkPolicySpec
 from lerobot.policies.common.vla_utils import pad_vector
 from lerobot.policies.pretrained import PreTrainedPolicy
+from lerobot.policies.rtc.modeling_rtc import RTCProcessor
 from lerobot.policies.utils import log_model_loading_keys
 from lerobot.utils.constants import ACTION, OBS_STATE
 from lerobot.utils.device_utils import resolve_safetensors_device
 from lerobot.utils.import_utils import _diffusers_available, _transformers_available, require_package
 
+from .tactile_cosmos3 import UniVTACTactileEncoder
 from .configuration_cosmos3 import (
     RESOLUTION_TIER_LIMITS,
     Cosmos3Config,
@@ -161,7 +164,13 @@ class Cosmos3Policy(PreTrainedPolicy):
 
         # Video latents of the last chunk with `save_predicted_video`, read and cleared by lerobot-eval.
         self.last_predicted_latents: Tensor | None = None
+        self.init_rtc_processor()
         self.reset()
+
+    def init_rtc_processor(self):
+        """(Re)build the RTC processor of `config.rtc_config` on the sampler, e.g. after setting it at deploy."""
+        rtc_config = self.config.rtc_config
+        self.model.rtc_processor = RTCProcessor(rtc_config) if rtc_config is not None and rtc_config.enabled else None
 
     def get_optim_params(self) -> list[dict[str, Any]]:
         """
@@ -169,7 +178,7 @@ class Cosmos3Policy(PreTrainedPolicy):
         (`Cosmos3VFMNetwork._action_modules`) at `optimizer_action_lr_multiplier` times the learning rate, the
         others at the learning rate.
         """
-        action_modules = self.model.network._action_modules
+        action_modules = self.model.network._action_modules + self.model.network._tactile_head_modules
         action_params: list[nn.Parameter] = []
         other_params: list[nn.Parameter] = []
         for name, param in self.named_parameters():
@@ -186,7 +195,7 @@ class Cosmos3Policy(PreTrainedPolicy):
         """LoRA on the attention projections of the generation pathway, the action modules train in full."""
         return {
             "target_modules": ["q_proj_gen", "k_proj_gen", "v_proj_gen", "o_proj_gen"],
-            "modules_to_save": list(Cosmos3VFMNetwork._action_modules),
+            "modules_to_save": list(Cosmos3VFMNetwork._action_modules + Cosmos3VFMNetwork._tactile_modules),
         }
 
     @classmethod
@@ -198,29 +207,36 @@ class Cosmos3Policy(PreTrainedPolicy):
         native `keys_to_skip_loading`), then `load_action_modules` turns back to true so the checkpoints of
         the run load them.
         """
-        if model.config.load_action_modules:
+        network = model.model.network
+
+        def in_modules(key: str, modules: list[str]) -> bool:
+            return any(part in modules for part in key.split("."))
+
+        if model.config.load_action_modules and not network._tactile_modules_present:
             return super()._load_checkpoint(model, checkpoint, map_location, strict)
-        action_modules = model.model.network._action_modules
+        skipped = [] if model.config.load_action_modules else list(network._action_modules)
         state_dict = {
             key: value
             for key, value in checkpoint.load_state_dict(
                 device=resolve_safetensors_device(map_location)
             ).items()
-            if not any(part in action_modules for part in key.split("."))
+            if not in_modules(key, skipped)
         }
+        # A base checkpoint has no tactile modules: they keep their initialization (the UniVTAC encoder weights).
+        has_tactile = any(in_modules(key, network._tactile_modules) for key in state_dict)
+        optional = skipped + ([] if has_tactile else list(network._tactile_modules))
         missing_keys, unexpected_keys = model.load_state_dict(state_dict, strict=False)
-        missing_keys = [
-            key for key in missing_keys if not any(part in action_modules for part in key.split("."))
-        ]
+        missing_keys = [key for key in missing_keys if not in_modules(key, optional)]
         if strict and (missing_keys or unexpected_keys):
             raise RuntimeError(
                 f"Missing keys {missing_keys}, unexpected keys {unexpected_keys} in {checkpoint.files}."
             )
         log_model_loading_keys(missing_keys, unexpected_keys)
-        model.config.load_action_modules = True
-        logging.info(
-            f"Kept the initialization of the action modules {action_modules} when loading {checkpoint.files}."
-        )
+        if skipped:
+            model.config.load_action_modules = True
+            logging.info(f"Kept the initialization of the action modules {skipped} when loading {checkpoint.files}.")
+        if network._tactile_modules_present and not has_tactile:
+            logging.info(f"Kept the initialization of the tactile modules when loading {checkpoint.files}.")
         return model
 
     def reset(self):
@@ -242,12 +258,39 @@ class Cosmos3Policy(PreTrainedPolicy):
         """Samples whose clip and action chunk lie inside their episode `[batch]`, from the `*_is_pad` flags."""
         in_episode = torch.ones(batch[ACTION].shape[0], dtype=torch.bool, device=batch[ACTION].device)
         for key, value in batch.items():
-            if key.endswith("_is_pad"):
+            # Tactile frames past the episode end only leave their own tokens out of the loss.
+            if key.endswith("_is_pad") and key.removesuffix("_is_pad") not in self.config.tactile_keys:
                 in_episode &= ~value.any(dim=-1)
         return in_episode
 
+    def prepare_tactile(self, batch: dict[str, Tensor]) -> tuple[Tensor | None, Tensor | None]:
+        """
+        The tactile images `[batch, frames, streams, 3, H, W]` in [0, 1] (the frames of `tactile_frame_offsets` in
+        training, the current frame at inference) and the validity of the future frames `[batch, future]`
+        (False past the episode end), None without tactile streams.
+        """
+        if not self.config.tactile_keys:
+            return None, None
+        frames = []
+        for key in self.config.tactile_keys:
+            images = batch[key]
+            frames.append(images[:, None] if images.ndim == 4 else images)
+        images = torch.stack(frames, dim=2)
+        valid = torch.ones(images.shape[0], images.shape[1] - 1, dtype=torch.bool, device=images.device)
+        for key in self.config.tactile_keys:
+            pad = batch.get(f"{key}_is_pad")
+            if pad is not None and pad.ndim == 2 and pad.shape[1] == images.shape[1]:
+                valid &= ~pad[:, 1:]
+        return images, valid
+
+    def update(self):
+        """After every optimizer step: the EMA of the tactile target encoder."""
+        if self.config.tactile_keys and self.config.tactile_encoder_trainable:
+            self.model.network.update_tactile_target(self.config.tactile_ema_decay)
+
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict[str, float]]:
-        """Run the batch through the model and compute the joint video and action loss for training."""
+        """Run the batch through the model and compute the joint video, action and tactile loss for training."""
+        tactile_images, tactile_future_valid = self.prepare_tactile(batch)
         loss, losses = self.model(
             input_ids=batch["input_ids"],
             pixel_values_videos_gen=batch["pixel_values_videos_gen"],
@@ -262,6 +305,8 @@ class Cosmos3Policy(PreTrainedPolicy):
             image_grid_thw=batch.get("image_grid_thw"),
             video_grid_thw=batch.get("video_grid_thw"),
             loss_mask=self.prepare_loss_mask(batch),
+            tactile_images=tactile_images,
+            tactile_future_valid=tactile_future_valid,
         )
         return loss, {name: value.item() for name, value in losses.items()}
 
@@ -287,6 +332,8 @@ class Cosmos3Policy(PreTrainedPolicy):
             negative_input_ids=batch.get("negative_input_ids"),
             negative_attention_mask=batch.get("negative_attention_mask"),
             negative_mm_token_type_ids=batch.get("negative_mm_token_type_ids"),
+            tactile_images=self.prepare_tactile(batch)[0],
+            rtc_kwargs={k: kwargs[k] for k in ("prev_chunk_left_over", "inference_delay", "execution_horizon") if k in kwargs},
         )
         if self.config.save_predicted_video:
             self.last_predicted_latents = video_latents.cpu()
@@ -321,7 +368,7 @@ class Cosmos3Policy(PreTrainedPolicy):
         `[frames, height, width, 3]`. The chunks are decoded one by one and their frames concatenated.
         """
         vae = self.model.network.vae
-        latent_frames_per_chunk = 1 + self.config.chunk_size // vae.config.scale_factor_temporal
+        latent_frames_per_chunk = 1 + self.config.num_video_latent_frames
         if latents.shape[2] % latent_frames_per_chunk != 0:
             raise ValueError(
                 f"{latents.shape[2]} latent frames do not split into chunks of {latent_frames_per_chunk}."
@@ -367,6 +414,8 @@ class FlowState:
 
     video_latents: Tensor
     actions: Tensor
+    # Normalized tactile latents `[batch, frames, streams, tactile_latent_dim]`, None without tactile streams.
+    tactile: Tensor | None = None
 
 
 @dataclass
@@ -385,6 +434,10 @@ class SequencePlan:
     video_condition_mask: Tensor
     action_condition_mask: Tensor
     action_start_frame_offset: Tensor
+    # `[batch, tactile_frames]`, True on the current (clean) frame, and the dataset frame offset of every
+    # tactile token `[tactile_frames * streams]`. None without tactile streams.
+    tactile_condition_mask: Tensor | None = None
+    tactile_token_offsets: Tensor | None = None
 
 
 # (x_t, timestep) -> v_t, the timestep a scalar tensor in [0, num_train_timesteps].
@@ -433,6 +486,8 @@ class OmniMoTModel(nn.Module):
         video_sigmas: Tensor | None = None,
         action_sigmas: Tensor | None = None,
         loss_mask: Tensor | None = None,
+        tactile_images: Tensor | None = None,
+        tactile_future_valid: Tensor | None = None,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """
         Flow matching loss of a training batch.
@@ -466,14 +521,24 @@ class OmniMoTModel(nn.Module):
         batch_size, num_actions = packed_actions.shape[:2]
         plan = self.build_sequence_plan(video_grid_thw_gen, num_actions)
         clean = self.encode_clean(pixel_values_videos_gen, video_grid_thw_gen, packed_actions, plan)
+        clean.tactile = self.encode_tactile(tactile_images, plan, training=True)
         if noise is None:
-            noise = FlowState(torch.randn_like(clean.video_latents), torch.randn_like(clean.actions))
+            noise = FlowState(
+                torch.randn_like(clean.video_latents),
+                torch.randn_like(clean.actions),
+                None if clean.tactile is None else torch.randn_like(clean.tactile),
+            )
         if video_sigmas is None or action_sigmas is None:
             height, width = pixel_values_videos_gen.shape[-2:]
             video_sigmas, action_sigmas = self.sample_training_sigmas(
                 batch_size, height, width, actions.device
             )
-        noisy = self.add_noise(clean, noise, video_sigmas, action_sigmas, plan)
+        tactile_sigmas = video_sigmas
+        if clean.tactile is not None and self.config.independent_tactile_schedule:
+            tactile_sigmas = self.sample_train_time(
+                self.config.tactile_time_distribution, batch_size, self.config.tactile_training_shift
+            ).to(video_sigmas.device)
+        noisy = self.add_noise(clean, noise, video_sigmas, action_sigmas, plan, tactile_sigmas)
 
         position_ids = self.network.get_rope_index(
             input_ids,
@@ -485,6 +550,7 @@ class OmniMoTModel(nn.Module):
             mm_token_type_ids=mm_token_type_ids,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
+            tactile_token_offsets=plan.tactile_token_offsets,
         )
         velocity = self.predict_velocity(
             noisy,
@@ -498,11 +564,62 @@ class OmniMoTModel(nn.Module):
             pixel_values_videos=pixel_values_videos,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
+            tactile_timesteps=tactile_sigmas * self.config.num_train_timesteps,
         )
         target = FlowState(noise.video_latents - clean.video_latents, noise.actions - clean.actions)
         video_loss, action_loss = self.flow_matching_loss(velocity, target, plan, loss_mask)
         loss = self.config.video_loss_weight * video_loss + self.config.action_loss_weight * action_loss
-        return loss, {"video_loss": video_loss.detach(), "action_loss": action_loss.detach()}
+        losses = {"video_loss": video_loss.detach(), "action_loss": action_loss.detach()}
+        if clean.tactile is not None and self.config.tactile_future_frames:
+            tactile_loss = self.tactile_loss(
+                velocity.tactile, noise.tactile - clean.tactile, plan, tactile_future_valid, loss_mask
+            )
+            loss = loss + self.config.tactile_loss_weight * tactile_loss
+            losses["tactile_loss"] = tactile_loss.detach()
+        return loss, losses
+
+    def encode_tactile(self, tactile_images: Tensor | None, plan: SequencePlan, training: bool) -> Tensor | None:
+        """
+        The normalized tactile latents `[batch, frames, streams, tactile_latent_dim]` of the sequence plan: the
+        current frame from the encoder, the future frames from the target encoder in training and zero for
+        sampling (only the current frame is given).
+        """
+        if plan.tactile_condition_mask is None:
+            return None
+        if tactile_images is None:
+            raise ValueError(f"The batch has no tactile images for tactile_keys={self.config.tactile_keys}.")
+        num_frames = plan.tactile_condition_mask.shape[1]
+        current = self.network.encode_tactile(tactile_images[:, :1], target=False)  # [B,1,S,L]
+        if training:
+            if tactile_images.shape[1] != num_frames:
+                raise ValueError(f"Expected {num_frames} tactile frames, got {tactile_images.shape[1]}.")
+            future = self.network.encode_tactile(tactile_images[:, 1:], target=True)
+        else:
+            future = current.new_zeros(current.shape[0], num_frames - 1, *current.shape[2:])
+        return torch.cat([current, future], dim=1)
+
+    def tactile_loss(
+        self,
+        velocity: Tensor,
+        target: Tensor,
+        plan: SequencePlan,
+        future_valid: Tensor | None,
+        loss_mask: Tensor | None,
+    ) -> Tensor:
+        """
+        Mean squared velocity error over the noisy tactile tokens inside the episode and the latent channels,
+        per sample, averaged over the samples of `loss_mask`.
+        """
+        noisy = ~plan.tactile_condition_mask  # [B,T]
+        if future_valid is not None:
+            noisy = noisy.clone()
+            noisy[:, 1:] &= future_valid
+        error = ((velocity - target) ** 2).mean(dim=-1)  # [B,T,S]
+        weights = noisy[:, :, None].float().expand_as(error)
+        per_sample = (error * weights).sum(dim=(1, 2)) / weights.sum(dim=(1, 2)).clamp(min=1)
+        if loss_mask is None:
+            loss_mask = torch.ones_like(per_sample, dtype=torch.bool)
+        return per_sample.where(loss_mask, 0.0).sum() / loss_mask.sum().clamp(min=1)
 
     @torch.no_grad()
     def generate(
@@ -523,6 +640,8 @@ class OmniMoTModel(nn.Module):
         negative_mm_token_type_ids: Tensor | None = None,
         noise: FlowState | None = None,
         generator: torch.Generator | None = None,
+        tactile_images: Tensor | None = None,
+        rtc_kwargs: dict[str, Any] | None = None,
     ) -> tuple[Tensor, Tensor]:
         """
         Sample the actions and the video latents with the sampling settings of the config. The arguments shared
@@ -549,9 +668,12 @@ class OmniMoTModel(nn.Module):
         """
         batch_size, device = video_grid_thw_gen.shape[0], pixel_values_videos_gen.device
         chunk_size = self.config.chunk_size
-        num_frames = (int(video_grid_thw_gen[0, 0]) - 1) * self.network.vae.config.scale_factor_temporal + 1
-        if num_frames != chunk_size + 1:
-            raise ValueError(f"The clip has {num_frames} frames, chunk_size + 1 is {chunk_size + 1}.")
+        num_latent_frames = int(video_grid_thw_gen[0, 0])
+        if num_latent_frames != 1 + self.config.num_video_latent_frames:
+            raise ValueError(
+                f"The clip has {num_latent_frames} latent frames, the config "
+                f"{1 + self.config.num_video_latent_frames}."
+            )
         # Placeholder actions, replaced by noise.
         actions = torch.zeros(batch_size, chunk_size, self.config.max_action_dim, device=device)
         packed_actions = self.pack_actions(actions, state)
@@ -568,6 +690,7 @@ class OmniMoTModel(nn.Module):
             mm_token_type_ids=mm_token_type_ids,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
+            tactile_token_offsets=plan.tactile_token_offsets,
         )
         guidance_scale = self.config.guidance_scale
         # Timesteps strictly inside (low, high) get the guidance, all of them when guidance_interval is None.
@@ -584,13 +707,18 @@ class OmniMoTModel(nn.Module):
                 action_start_frame_offset=plan.action_start_frame_offset,
                 attention_mask=negative_attention_mask,
                 mm_token_type_ids=negative_mm_token_type_ids,
+                tactile_token_offsets=plan.tactile_token_offsets,
             )
 
         clean = self.encode_clean(pixel_values_videos_gen, video_grid_thw_gen, packed_actions, plan)
+        clean.tactile = self.encode_tactile(tactile_images, plan, training=False)
         if noise is None:
             video_noise = torch.randn(clean.video_latents.shape, generator=generator, device=device)
             action_noise = torch.randn(clean.actions.shape, generator=generator, device=device)
-            noise = FlowState(video_noise, action_noise)
+            tactile_noise = None
+            if clean.tactile is not None:
+                tactile_noise = torch.randn(clean.tactile.shape, generator=generator, device=device)
+            noise = FlowState(video_noise, action_noise, tactile_noise)
         # Noise level 1 outside the conditions, the conditions keep their clean values.
         ones = clean.actions.new_ones(batch_size)
         noisy = self.add_noise(clean, noise, ones, ones, plan)
@@ -629,9 +757,21 @@ class OmniMoTModel(nn.Module):
             v_cond_action, v_uncond_action = velocity.actions, uncond_velocity.actions
             video_velocity = v_uncond_video + guidance_scale * (v_cond_video - v_uncond_video)
             action_velocity = v_uncond_action + guidance_scale * (v_cond_action - v_uncond_action)
-            return self.mask_velocity(FlowState(video_velocity, action_velocity), plan)
+            tactile_velocity = None
+            if velocity.tactile is not None:
+                v_cond_tactile, v_uncond_tactile = velocity.tactile, uncond_velocity.tactile
+                tactile_velocity = v_uncond_tactile + guidance_scale * (v_cond_tactile - v_uncond_tactile)
+            return self.mask_velocity(FlowState(video_velocity, action_velocity, tactile_velocity), plan)
 
-        sampled = self.sample(velocity_fn, noisy)
+        rtc = None
+        processor = getattr(self, "rtc_processor", None)
+        if processor is not None and rtc_kwargs and rtc_kwargs.get("prev_chunk_left_over") is not None:
+            if self.config.use_state:
+                raise NotImplementedError("RTC with use_state (a state action in front of the chunk).")
+            rtc = dict(rtc_kwargs, processor=processor, original_action_dim=self.config.original_action_dim)
+        sampled = self.sample(velocity_fn, noisy, rtc=rtc)
+        # The sampled tactile latents of the last chunk (current frame first), for analysis.
+        self.last_predicted_tactile = sampled.tactile
         return self.unpack_actions(sampled.actions), sampled.video_latents
 
     def pack_actions(self, actions: Tensor, state: Tensor | None = None) -> Tensor:
@@ -681,7 +821,10 @@ class OmniMoTModel(nn.Module):
         temporal_compression = self.network.vae.config.scale_factor_temporal
         num_frames = (num_latent_frames - 1) * temporal_compression + 1  # pixel frames of the clip
         num_base_actions = num_actions - num_history_actions
-        if mode == "policy" or num_base_actions == num_frames - 1:  # Case A
+        if self.config.video_stride != 1 or self.config.video_latent_frames is not None:
+            # Video decoupled from the chunk: one action per dataset frame, the state action when configured.
+            has_state = self.config.use_state
+        elif mode == "policy" or num_base_actions == num_frames - 1:  # Case A
             has_state = False
         elif num_base_actions == num_frames:  # Case B
             has_state = True
@@ -699,10 +842,19 @@ class OmniMoTModel(nn.Module):
         device = video_grid_thw_gen.device
         video_condition_mask = torch.arange(num_latent_frames, device=device) < num_condition_frames
         action_condition_mask = torch.arange(num_actions, device=device) < num_condition_actions
+        tactile_condition_mask = tactile_token_offsets = None
+        if self.config.tactile_keys:
+            offsets = self.config.tactile_frame_offsets  # the current frame first
+            tactile_condition_mask = (torch.arange(len(offsets), device=device) < 1).expand(batch_size, -1)
+            tactile_token_offsets = torch.tensor(offsets, device=device, dtype=torch.float32).repeat_interleave(
+                len(self.config.tactile_keys)
+            )
         return SequencePlan(
             video_condition_mask.expand(batch_size, -1),
             action_condition_mask.expand(batch_size, -1),
             torch.full((batch_size,), action_start_frame_offset, device=device),
+            tactile_condition_mask,
+            tactile_token_offsets,
         )
 
     def encode_clean(
@@ -782,19 +934,25 @@ class OmniMoTModel(nn.Module):
         video_sigmas: Tensor,
         action_sigmas: Tensor,
         plan: SequencePlan,
+        tactile_sigmas: Tensor | None = None,
     ) -> FlowState:
         """
         `x_t = sigma * noise + (1 - sigma) * x_0` with the noise level of every sample `[batch]`, the native
         rectified flow interpolation. The condition frames and actions keep `x_0` (noise level 0), and the padded
         action channels after `original_action_dim` stay zero.
         """
+        tactile = None
+        if clean.tactile is not None:
+            sigmas = video_sigmas if tactile_sigmas is None else tactile_sigmas
+            sigmas = (sigmas[:, None] * ~plan.tactile_condition_mask)[:, :, None, None]  # [B,T_tac,1,1]
+            tactile = noise.tactile * sigmas + clean.tactile * (1 - sigmas)
         video_sigmas = video_sigmas[:, None] * ~plan.video_condition_mask  # [B,T]
         video_sigmas = video_sigmas[:, None, :, None, None]  # [B,1,T,1,1]
         video_latents = noise.video_latents * video_sigmas + clean.video_latents * (1 - video_sigmas)
         action_sigmas = (action_sigmas[:, None] * ~plan.action_condition_mask)[:, :, None]  # [B,T_act,1]
         actions = noise.actions * action_sigmas + clean.actions * (1 - action_sigmas)
         actions[..., self.config.original_action_dim :] = 0.0
-        return FlowState(video_latents, actions)
+        return FlowState(video_latents, actions, tactile)
 
     def flow_matching_loss(
         self, velocity: FlowState, target: FlowState, plan: SequencePlan, loss_mask: Tensor | None = None
@@ -833,6 +991,7 @@ class OmniMoTModel(nn.Module):
         pixel_values_videos: Tensor | None = None,
         image_grid_thw: Tensor | None = None,
         video_grid_thw: Tensor | None = None,
+        tactile_timesteps: Tensor | None = None,
     ) -> FlowState:
         """
         One network call: the float32 velocity at `x_t` conditioned on one prompt, the conditional prompt with
@@ -863,10 +1022,26 @@ class OmniMoTModel(nn.Module):
             actions=x_t.actions,
             action_timesteps=action_timesteps[:, None].expand(-1, num_actions),
             action_condition_mask=plan.action_condition_mask,
+            **self.tactile_network_inputs(x_t, video_timesteps, tactile_timesteps, plan),
         )
         if output.video_velocity is None or output.action_velocity is None:
             raise ValueError("The network output has no action velocity.")
-        return FlowState(output.video_velocity.float(), output.action_velocity.float())
+        tactile_velocity = None if output.tactile_velocity is None else output.tactile_velocity.float()
+        return FlowState(output.video_velocity.float(), output.action_velocity.float(), tactile_velocity)
+
+    @staticmethod
+    def tactile_network_inputs(
+        x_t: FlowState, video_timesteps: Tensor, tactile_timesteps: Tensor | None, plan: SequencePlan
+    ) -> dict[str, Tensor]:
+        """The tactile arguments of the network call, none without tactile streams."""
+        if x_t.tactile is None:
+            return {}
+        timesteps = video_timesteps if tactile_timesteps is None else tactile_timesteps
+        return {
+            "tactile": x_t.tactile,
+            "tactile_timesteps": timesteps[:, None].expand(-1, x_t.tactile.shape[1]),
+            "tactile_condition_mask": plan.tactile_condition_mask,
+        }
 
     def mask_velocity(self, velocity: FlowState, plan: SequencePlan) -> FlowState:
         """Zero the velocity on the condition frames and actions and on the padded action channels."""
@@ -875,22 +1050,56 @@ class OmniMoTModel(nn.Module):
         )
         actions = velocity.actions.masked_fill(plan.action_condition_mask[:, :, None], 0.0)
         actions[..., self.config.original_action_dim :] = 0.0
-        return FlowState(video_latents, actions)
+        tactile = None
+        if velocity.tactile is not None:
+            tactile = velocity.tactile.masked_fill(plan.tactile_condition_mask[:, :, None, None], 0.0)
+        return FlowState(video_latents, actions, tactile)
 
-    def sample(self, velocity_fn: VelocityFn, x_t: FlowState) -> FlowState:
+    def sample(self, velocity_fn: VelocityFn, x_t: FlowState, rtc: dict[str, Any] | None = None) -> FlowState:
         """
         Integrate the flow ODE from noise to the data with UniPC, calling only `velocity_fn`. The video and
         the actions get a scheduler each, which updates every element as one scheduler on their concatenation
         does (the native sampler).
+
+        With `rtc` (UniVTAC), the action velocity of every step gets the Real-Time Chunking guidance of
+        `rtc["processor"]` towards `rtc["prev_chunk_left_over"]` (normalized actions, zero padded to the action
+        channels) before the action scheduler step. The flow is x_t = sigma * noise + (1 - sigma) * data with
+        the velocity noise - data, as in the RTC processor (time = sigma); the video and tactile velocities come
+        from the same network call.
         """
         device = x_t.video_latents.device
         video_scheduler = self.make_scheduler(device)
         action_scheduler = self.make_scheduler(device)
-        for timestep in video_scheduler.timesteps:
-            velocity = velocity_fn(x_t, timestep)
+        tactile_scheduler = self.make_scheduler(device) if x_t.tactile is not None else None
+        for step, timestep in enumerate(video_scheduler.timesteps):
+            if rtc is None:
+                velocity = velocity_fn(x_t, timestep)
+            else:
+                calls: list[FlowState] = []
+
+                def action_velocity(actions: Tensor, x_t=x_t, timestep=timestep, calls=calls) -> Tensor:
+                    # The RTC correction needs no gradient through the network (the processor enables grad
+                    # around this call only for its x_t - time * v term), so build no graph here.
+                    with torch.no_grad():
+                        calls.append(velocity_fn(FlowState(x_t.video_latents, actions.detach(), x_t.tactile), timestep))
+                    return calls[-1].actions
+
+                guided = rtc["processor"].denoise_step(
+                    x_t=x_t.actions,
+                    prev_chunk_left_over=rtc["prev_chunk_left_over"].to(x_t.actions),
+                    inference_delay=rtc.get("inference_delay", 0),
+                    time=float(video_scheduler.sigmas[step]),
+                    original_denoise_step_partial=action_velocity,
+                    execution_horizon=rtc.get("execution_horizon"),
+                )
+                guided[..., rtc["original_action_dim"] :] = 0.0  # padded channels stay untouched
+                velocity = FlowState(calls[-1].video_latents, guided.detach(), calls[-1].tactile)
             x_t = FlowState(
                 video_scheduler.step(velocity.video_latents, timestep, x_t.video_latents).prev_sample,
                 action_scheduler.step(velocity.actions, timestep, x_t.actions).prev_sample,
+                None
+                if tactile_scheduler is None
+                else tactile_scheduler.step(velocity.tactile, timestep, x_t.tactile).prev_sample,
             )
         return x_t
 
@@ -930,6 +1139,7 @@ class Cosmos3VFMNetworkOutput(ModelOutput):
 
     video_velocity: Tensor | None = None
     action_velocity: Tensor | None = None
+    tactile_velocity: Tensor | None = None
     last_hidden_state: Tensor | None = None
     last_hidden_state_gen: Tensor | None = None
 
@@ -953,6 +1163,10 @@ class Cosmos3VFMNetwork(nn.Module):
     # Action modules: trained at `optimizer_action_lr_multiplier` times the learning rate, not loaded with
     # `load_action_modules` false.
     _action_modules = ["action2llm", "llm2action", "action_modality_embed"]
+    # Tactile modality (UniVTAC extension): the head modules train at the action learning rate multiplier, the
+    # encoders at the learning rate. Missing from a base checkpoint, they keep their initialization.
+    _tactile_head_modules = ["tactile2llm", "llm2tactile", "tactile_modality_embed", "tactile_stream_embed"]
+    _tactile_modules = _tactile_head_modules + ["tactile_encoder", "tactile_target_encoder"]
     # Generation pathway modules of the backbone (the native "moe_gen" modules and `k_norm_und_for_gen` of
     # Cosmos3 Edge), the only backbone modules that train with `train_gen_stream_only`.
     _gen_stream_modules = [
@@ -987,6 +1201,18 @@ class Cosmos3VFMNetwork(nn.Module):
         self.action2llm = DomainAwareLinear(config.max_action_dim, hidden_size, config.num_embodiment_domains)
         self.llm2action = DomainAwareLinear(hidden_size, config.max_action_dim, config.num_embodiment_domains)
         self.action_modality_embed = ModalityEmbedding(hidden_size)
+        self._tactile_modules_present = bool(config.tactile_keys)
+        if config.tactile_keys:
+            latent_dim = config.tactile_latent_dim
+            self.tactile_encoder = UniVTACTactileEncoder(
+                config.tactile_backbone, latent_dim, config.tactile_input_size, config.tactile_encoder_path
+            )
+            if config.tactile_encoder_trainable:
+                self.tactile_target_encoder = copy.deepcopy(self.tactile_encoder)
+            self.tactile2llm = nn.Linear(latent_dim, hidden_size)
+            self.llm2tactile = nn.Linear(hidden_size, latent_dim)
+            self.tactile_modality_embed = ModalityEmbedding(hidden_size)
+            self.tactile_stream_embed = nn.Parameter(torch.zeros(len(config.tactile_keys), hidden_size))
 
         self._init_weights()
         self._set_requires_grad()
@@ -1005,10 +1231,22 @@ class Cosmos3VFMNetwork(nn.Module):
         self.llm2action._init_weights(self.llm2action.input_size**-0.5)
         std = self.action_modality_embed.weight.numel() ** -0.5
         nn.init.trunc_normal_(self.action_modality_embed.weight, std=std, a=-3 * std, b=3 * std)
+        if self._tactile_modules_present:
+            for linear in (self.tactile2llm, self.llm2tactile):
+                std = linear.in_features**-0.5
+                nn.init.trunc_normal_(linear.weight, std=std, a=-3 * std, b=3 * std)
+                nn.init.zeros_(linear.bias)
+            for weight in (self.tactile_modality_embed.weight, self.tactile_stream_embed):
+                std = weight.shape[-1] ** -0.5
+                nn.init.trunc_normal_(weight, std=std, a=-3 * std, b=3 * std)
 
     def _set_requires_grad(self):
         """Freeze the VAE, which never trains, and the parts the training switches of the config leave frozen."""
         self.vae.requires_grad_(False)
+        if self._tactile_modules_present:
+            self.tactile_encoder.requires_grad_(self.config.tactile_encoder_trainable)
+            if hasattr(self, "tactile_target_encoder"):
+                self.tactile_target_encoder.requires_grad_(False)
         # Freeze the unused language modeling head, unless it is tied to the input embedding.
         lm_head = self.mot_backbone.lm_head
         if lm_head.weight is not self.mot_backbone.get_input_embeddings().weight:
@@ -1109,6 +1347,7 @@ class Cosmos3VFMNetwork(nn.Module):
         mm_token_type_ids: Tensor | None = None,
         image_grid_thw: Tensor | None = None,
         video_grid_thw: Tensor | None = None,
+        tactile_token_offsets: Tensor | None = None,
     ) -> Tensor:
         """
         M-RoPE positions of both pathways, the native unified 3D M-RoPE.
@@ -1170,11 +1409,18 @@ class Cosmos3VFMNetwork(nn.Module):
         action_frames = torch.arange(num_actions, device=device, dtype=torch.float32)
         action_frames = action_frames[None, :] + action_start_frame_offset.to(device)[:, None]  # [B,T_act]
         action_t = (
-            gen_start[:, None] + action_frames * (frame_step / temporal_compression)[:, None]
+            gen_start[:, None]
+            + action_frames * (frame_step / (temporal_compression * self.config.video_stride))[:, None]
         )  # [B,T_act]
         action_position_ids = torch.stack([action_t, torch.zeros_like(action_t), torch.zeros_like(action_t)])
 
-        return torch.cat([text_position_ids, video_position_ids, action_position_ids], dim=2)
+        parts = [text_position_ids, video_position_ids, action_position_ids]
+        if tactile_token_offsets is not None:
+            # Tactile token at dataset frame offset k: k frames on the time axis, like the actions.
+            per_frame = frame_step / (temporal_compression * self.config.video_stride)  # [B]
+            tactile_t = gen_start[:, None] + tactile_token_offsets.to(device)[None, :] * per_frame[:, None]
+            parts.append(torch.stack([tactile_t, torch.zeros_like(tactile_t), torch.zeros_like(tactile_t)]))
+        return torch.cat(parts, dim=2)
 
     def merge_gen_stream(self, video_embeds: Tensor, action_embeds: Tensor | None) -> Tensor:
         """Lay out the generation stream as `[video | actions]`."""
@@ -1207,6 +1453,9 @@ class Cosmos3VFMNetwork(nn.Module):
         pixel_values_videos: Tensor | None = None,
         image_grid_thw: Tensor | None = None,
         video_grid_thw: Tensor | None = None,
+        tactile: Tensor | None = None,
+        tactile_timesteps: Tensor | None = None,
+        tactile_condition_mask: Tensor | None = None,
         **kwargs,
     ) -> Cosmos3VFMNetworkOutput:
         """
@@ -1242,6 +1491,12 @@ class Cosmos3VFMNetwork(nn.Module):
                 raise ValueError("actions need action_timesteps and action_condition_mask")
             action_embeds = self.embed_actions(actions, action_timesteps, action_condition_mask, domain_id)
         inputs_embeds_gen = self.merge_gen_stream(video_embeds, action_embeds)  # [B,G,D]
+        num_tactile_tokens = 0
+        if tactile is not None:
+            # Layout [video | actions | tactile].
+            tactile_embeds = self.embed_tactile(tactile, tactile_timesteps, tactile_condition_mask)
+            num_tactile_tokens = tactile_embeds.shape[1]
+            inputs_embeds_gen = torch.cat([inputs_embeds_gen, tactile_embeds], dim=1)
 
         outputs = self.mot_backbone.model(
             input_ids=input_ids,
@@ -1254,8 +1509,14 @@ class Cosmos3VFMNetwork(nn.Module):
             video_grid_thw=video_grid_thw,
             **kwargs,
         )
+        hidden_states_gen = outputs.last_hidden_state_gen
+        tactile_velocity = None
+        if num_tactile_tokens:
+            tactile_hidden_states = hidden_states_gen[:, -num_tactile_tokens:]
+            hidden_states_gen = hidden_states_gen[:, :-num_tactile_tokens]
+            tactile_velocity = self.llm2tactile(tactile_hidden_states).view(tactile.shape)
         video_hidden_states, action_hidden_states = self.split_gen_stream(
-            outputs.last_hidden_state_gen, num_video_tokens=video_embeds.shape[1]
+            hidden_states_gen, num_video_tokens=video_embeds.shape[1]
         )
         video_velocity = self.unpatchify(self.llm2vae(video_hidden_states), video_latents.shape)
         action_velocity = None
@@ -1265,6 +1526,7 @@ class Cosmos3VFMNetwork(nn.Module):
         return Cosmos3VFMNetworkOutput(
             video_velocity=video_velocity,
             action_velocity=action_velocity,
+            tactile_velocity=tactile_velocity,
             last_hidden_state=outputs.last_hidden_state,
             last_hidden_state_gen=outputs.last_hidden_state_gen,
         )
@@ -1298,6 +1560,43 @@ class Cosmos3VFMNetwork(nn.Module):
         action_embeds = self.action_modality_embed(action_embeds)
         timestep_embeds = self.embed_timesteps(action_timesteps).to(action_embeds.dtype)  # [B,T_act,D]
         return action_embeds + timestep_embeds.masked_fill(action_condition_mask.unsqueeze(-1), 0.0)
+
+    def embed_tactile(self, tactile: Tensor, tactile_timesteps: Tensor, tactile_condition_mask: Tensor) -> Tensor:
+        """
+        Project the tactile latents `[B,T,S,L]`, add the modality and stream embeddings and the timestep
+        embedding of the noisy frames, `[B,T*S,D]` (time-major).
+        """
+        embeds = self.tactile2llm(tactile.to(self.tactile2llm.weight.dtype))  # [B,T,S,D]
+        embeds = self.tactile_modality_embed(embeds) + self.tactile_stream_embed.to(embeds.dtype)
+        timestep_embeds = self.embed_timesteps(tactile_timesteps).to(embeds.dtype)  # [B,T,D]
+        timestep_embeds = timestep_embeds.masked_fill(tactile_condition_mask.unsqueeze(-1), 0.0)
+        return (embeds + timestep_embeds.unsqueeze(2)).flatten(1, 2)
+
+    def encode_tactile(self, images: Tensor, target: bool = False) -> Tensor:
+        """
+        Tactile images `[B,F,S,3,H,W]` in [0, 1] to layer-normalized float32 latents `[B,F,S,L]`. `target` uses the
+        EMA target encoder when the encoder trains; the encoder runs without gradients when it is frozen.
+        """
+        batch_size, frames, streams = images.shape[:3]
+        if frames == 0:
+            return images.new_zeros(batch_size, 0, streams, self.config.tactile_latent_dim, dtype=torch.float32)
+        encoder = self.tactile_encoder
+        if target and hasattr(self, "tactile_target_encoder"):
+            encoder = self.tactile_target_encoder
+        trains = self.config.tactile_encoder_trainable and not target and torch.is_grad_enabled()
+        with torch.set_grad_enabled(trains):
+            latents = encoder(images.flatten(0, 2))  # [B*F*S,L]
+        latents = F.layer_norm(latents.float(), latents.shape[-1:])
+        return latents.view(batch_size, frames, streams, -1)
+
+    @torch.no_grad()
+    def update_tactile_target(self, decay: float) -> None:
+        """EMA of the tactile encoder into the target encoder (parameters and buffers)."""
+        target = self.tactile_target_encoder
+        for target_param, param in zip(target.parameters(), self.tactile_encoder.parameters(), strict=True):
+            target_param.lerp_(param.detach().to(target_param.dtype), 1.0 - decay)
+        for target_buffer, buffer in zip(target.buffers(), self.tactile_encoder.buffers(), strict=True):
+            target_buffer.copy_(buffer)
 
     def patchify(self, video_latents: Tensor) -> Tensor:
         """`[B,C,T,H,W]` to `[B,T,h*w,p*p*C]`, zero padding H and W at the bottom and right to multiples of p."""

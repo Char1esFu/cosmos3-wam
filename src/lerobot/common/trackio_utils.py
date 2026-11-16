@@ -45,8 +45,6 @@ def cfg_to_group(cfg: TrainPipelineConfig) -> str:
     parts = [f"{trainable_kind}:{cfg.trainable_config.type}", f"seed:{cfg.seed}"]
     if cfg.dataset is not None:
         parts.append(f"dataset:{cfg.dataset.repo_id}")
-    if cfg.env is not None:
-        parts.append(f"env:{cfg.env.type}")
     return "-".join(parts)
 
 

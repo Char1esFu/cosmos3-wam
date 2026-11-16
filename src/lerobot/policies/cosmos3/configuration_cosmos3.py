@@ -32,6 +32,7 @@ from lerobot.configs.policies import PreTrainedConfig
 from lerobot.configs.types import NormalizationMode
 from lerobot.optim.optimizers import AdamWConfig
 from lerobot.optim.schedulers import WarmupStableDecaySchedulerConfig
+from lerobot.policies.rtc.configuration_rtc import RTCConfig
 from lerobot.utils.constants import ACTION
 from lerobot.utils.import_utils import _transformers_available
 
@@ -335,6 +336,39 @@ class Cosmos3Config(PreTrainedConfig):
     n_obs_steps: int = 1
     chunk_size: int = 16  # Number of action steps predicted per denoising call
     n_action_steps: int = 16  # Number of action steps to execute
+    # Video clip of the world model, decoupled from the action chunk (UniVTAC extension). The clip holds the
+    # condition frame and 4 * video_latent_frames future frames, video_stride dataset frames apart (the VAE
+    # encodes 4 consecutive clip frames into one latent frame, so the clip frames must be evenly spaced).
+    # video_latent_frames=None keeps the upstream layout: the clip ends with the action chunk,
+    # video_latent_frames = chunk_size / (4 * video_stride).
+    video_stride: int = 1
+    video_latent_frames: int | None = None
+    # Tactile modality of the generation pathway (UniVTAC extension). Every stream of `tactile_keys` (images
+    # that are not cameras of the canvas) is encoded by the UniVTAC ResNet into one token per frame. The current
+    # frame is a clean condition; `tactile_future_steps` future frames, `tactile_future_stride` dataset frames
+    # apart (horizon stride * steps), are denoised together with the video and the actions. Tokens per sample:
+    # streams * (1 + steps). The tokens sit on the M-RoPE time axis at their frame times, so the tactile stride
+    # and horizon are independent of the video ones. 0 steps keeps the tactile modality as a condition only.
+    # `tactile_future_offsets` replaces stride and steps by explicit dataset frame offsets (e.g. denser near t).
+    tactile_keys: list[str] = field(default_factory=list)
+    tactile_history_offsets: list[int] = field(default_factory=lambda: [0])
+    tactile_future_stride: int = 5
+    tactile_future_steps: int = 6
+    tactile_future_offsets: list[int] | None = None
+    tactile_encoder_path: str | None = None  # UniVTAC checkpoint (best.pth)
+    tactile_backbone: str = "resnet18"
+    tactile_latent_dim: int = 512
+    tactile_input_size: tuple[int, int] = (224, 224)
+    # False: the encoder is frozen and gives the conditions and the targets. True: the encoder trains through
+    # the condition tokens and the targets come from an EMA copy (a target encoder trained by its own
+    # prediction loss could collapse), updated after every optimizer step with `tactile_ema_decay`.
+    tactile_encoder_trainable: bool = False
+    tactile_ema_decay: float = 0.999
+    tactile_loss_weight: float = 10.0
+    # Draw the tactile noise level separately, otherwise the tactile tokens share the noise level of the video.
+    independent_tactile_schedule: bool = False
+    tactile_time_distribution: TimeDistribution = "logitnormal"
+    tactile_training_shift: float = 1.0
     # Actions are zero padded to this width, the width of the action projections.
     max_action_dim: int = 64
     # Storage dtype of the parameters, except the modules kept in float32.
@@ -413,6 +447,10 @@ class Cosmos3Config(PreTrainedConfig):
     sampler: Literal["unipc", "edm"] = "unipc"  # Solver of the flow ODE, EDM is not implemented yet
     # Keep the predicted video latents of every chunk for lerobot-eval to decode and save.
     save_predicted_video: bool = False
+    # Real-Time Chunking (UniVTAC): guide the sampled actions towards the unexecuted rest of the previous
+    # chunk (`predict_action_chunk(prev_chunk_left_over=..., inference_delay=..., execution_horizon=...)`).
+    # Inference only; None or disabled samples without guidance.
+    rtc_config: RTCConfig | None = None
 
     # Data layout, has to match the training data. `fps` and `view_size` left at None are taken from the
     # training dataset when the policy is built.
@@ -489,11 +527,27 @@ class Cosmos3Config(PreTrainedConfig):
         if not 0 <= self.domain_id < self.num_embodiment_domains:
             raise ValueError(f"domain_id={self.domain_id} is outside [0, {self.num_embodiment_domains}).")
         temporal_compression = self.vae.scale_factor_temporal or 1
-        if self.chunk_size % temporal_compression != 0:
-            raise ValueError(
-                f"chunk_size={self.chunk_size} must be a multiple of the VAE temporal compression "
-                f"{temporal_compression}: the clip of chunk_size + 1 frames encodes to whole latent frames."
-            )
+        if self.video_stride < 1:
+            raise ValueError(f"video_stride={self.video_stride} must be >= 1.")
+        if self.video_latent_frames is None:
+            if self.chunk_size % (temporal_compression * self.video_stride) != 0:
+                raise ValueError(
+                    f"chunk_size={self.chunk_size} must be a multiple of the VAE temporal compression "
+                    f"{temporal_compression} times video_stride={self.video_stride} when video_latent_frames is "
+                    "None (the clip then ends with the chunk); or set video_latent_frames."
+                )
+        elif self.video_latent_frames < 1:
+            raise ValueError(f"video_latent_frames={self.video_latent_frames} must be >= 1.")
+        if self.tactile_keys:
+            if list(self.tactile_history_offsets) != [0]:
+                raise NotImplementedError(
+                    "tactile_history_offsets other than [0] need a frame buffer at inference (not implemented)."
+                )
+            if self.tactile_future_stride < 1 or self.tactile_future_steps < 0:
+                raise ValueError("tactile_future_stride must be >= 1 and tactile_future_steps >= 0.")
+            offsets = self.tactile_future_frames
+            if any(offset < 1 for offset in offsets) or len(set(offsets)) != len(offsets):
+                raise ValueError(f"tactile future offsets must be distinct and > 0, got {offsets}.")
         if not 0.0 <= self.cfg_dropout_rate <= 1.0:
             raise ValueError(f"cfg_dropout_rate={self.cfg_dropout_rate} is outside [0, 1].")
 
@@ -522,6 +576,9 @@ class Cosmos3Config(PreTrainedConfig):
             if channels != 3:
                 raise ValueError(f"The first camera {image_features[0]} is not [3, H, W].")
             self.view_size = (height, width)
+        overlap = set(self.tactile_keys) & set(self.image_features)
+        if overlap:
+            raise ValueError(f"{sorted(overlap)} are tactile_keys and cameras of the canvas, pick one.")
         state = self.robot_state_feature
         action_shape = self.output_features[ACTION].shape
         if self.use_state and (state is None or state.shape != action_shape):
@@ -552,14 +609,50 @@ class Cosmos3Config(PreTrainedConfig):
         return None
 
     @property
+    def num_video_latent_frames(self) -> int:
+        """Future latent frames of the clip (the condition latent frame not included)."""
+        if self.video_latent_frames is not None:
+            return self.video_latent_frames
+        return self.chunk_size // ((self.vae.scale_factor_temporal or 1) * self.video_stride)
+
+    @property
+    def video_frame_offsets(self) -> list[int]:
+        """Dataset frame offsets of the clip: 0, s, 2s, ..., 4 * video_latent_frames * s."""
+        num_frames = (self.vae.scale_factor_temporal or 1) * self.num_video_latent_frames + 1
+        return [self.video_stride * i for i in range(num_frames)]
+
+    @property
+    def tactile_future_frames(self) -> list[int]:
+        """Dataset frame offsets of the predicted tactile frames: stride, 2*stride, ..., or the explicit offsets."""
+        if self.tactile_future_offsets is not None:
+            return sorted(self.tactile_future_offsets)
+        return [self.tactile_future_stride * (i + 1) for i in range(self.tactile_future_steps)]
+
+    @property
+    def tactile_frame_offsets(self) -> list[int]:
+        """Dataset frame offsets of the tactile streams, the current frame first, then the future frames."""
+        return sorted(set(self.tactile_history_offsets) | set(self.tactile_future_frames))
+
+    def image_delta_indices_for_key(self, key: str) -> list[int] | None:
+        """
+        Frame offsets of one image key of the dataset: the clip for the cameras of the canvas, the tactile offsets
+        for `tactile_keys`, None (current frame only) for the image keys the policy does not use.
+        """
+        if key in self.tactile_keys:
+            return self.tactile_frame_offsets
+        if self.input_features and key in self.input_features:
+            return self.video_frame_offsets
+        return None
+
+    @property
     def image_observation_delta_indices(self) -> list[int]:
-        """The video clip of a training sample: the condition frame and the chunk_size frames the actions lead to."""
-        return list(range(self.chunk_size + 1))
+        """The video clip of a training sample: the condition frame and the future frames (video_frame_offsets)."""
+        return self.video_frame_offsets
 
     @property
     def drop_n_last_frames(self) -> int:
-        """Training windows end inside their episode (no padded clips)."""
-        return self.chunk_size
+        """Training windows end inside their episode (no padded clips or actions)."""
+        return max(self.chunk_size, self.video_frame_offsets[-1])
 
     @property
     def action_delta_indices(self) -> list[int]:

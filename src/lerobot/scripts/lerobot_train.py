@@ -77,7 +77,6 @@ from lerobot.distributed import (
     make_accelerator,
     set_fsdp_wrap_modules,
 )
-from lerobot.envs import EnvConfig, close_envs, make_env, make_env_pre_post_processors
 from lerobot.jobs import submit_to_hf
 from lerobot.optim.ema import EMA
 from lerobot.optim.factory import make_optimizer_and_scheduler
@@ -113,21 +112,8 @@ else:
 if TYPE_CHECKING or _accelerate_available:
     from accelerate.utils import send_to_device
 
-from .lerobot_eval import eval_policy_all
 
 
-@contextmanager
-def _make_eval_envs(env_cfg: EnvConfig, eval_cfg: EvalConfig) -> Iterator[dict[str, dict[int, Any]]]:
-    """Create evaluation environments for one run and always dispose of them."""
-    envs = make_env(
-        env_cfg,
-        n_envs=eval_cfg.batch_size,
-        use_async_envs=eval_cfg.use_async_envs,
-    )
-    try:
-        yield envs
-    finally:
-        close_envs(envs)
 
 
 def _make_image_augmentation(
@@ -782,12 +768,6 @@ def train(cfg: TrainPipelineConfig) -> None:
         num_learnable_params = sum(p.numel() for p in policy.parameters() if p.requires_grad)
         num_total_params = sum(p.numel() for p in policy.parameters())
         logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {cfg.output_dir}")
-        if cfg.env is not None:
-            logging.info(f"{cfg.env.task=}")
-            logging.info("Creating environment processors")
-            env_preprocessor, env_postprocessor = make_env_pre_post_processors(
-                env_cfg=cfg.env, policy_cfg=cfg.policy
-            )
         logging.info(f"{cfg.steps=} ({format_big_number(cfg.steps)})")
         logging.info(f"{dataset.num_frames=} ({format_big_number(dataset.num_frames)})")
         logging.info(f"{dataset.num_episodes=}")
@@ -882,7 +862,6 @@ def train(cfg: TrainPipelineConfig) -> None:
         train_tracker.step()
         is_log_step = cfg.log_freq > 0 and step % cfg.log_freq == 0
         is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps)
-        is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
         is_eval_step = cfg.eval_steps > 0 and step % cfg.eval_steps == 0
 
         if is_log_step:
@@ -962,64 +941,6 @@ def train(cfg: TrainPipelineConfig) -> None:
                     trackio_logger.log_policy(checkpoint_dir)
             accelerator.wait_for_everyone()
 
-        if cfg.env and is_env_eval_step:
-            if is_main_process():
-                step_id = get_step_identifier(step, cfg.steps)
-                logging.info(f"Eval policy at step {step}")
-                eval_policy_model = accelerator.unwrap_model(policy)
-                # With EMA, evaluate the EMA weights: the swap happens only on the main process (the
-                # other ranks wait at the barrier below) and is exactly undone afterwards, so the live
-                # weights stay in sync across ranks.
-                with (
-                    ema.average_parameters(eval_policy_model) if ema is not None else nullcontext(),
-                    _make_eval_envs(cfg.env, cfg.eval) as eval_env,
-                    torch.no_grad(),
-                    accelerator.autocast(),
-                ):
-                    eval_info = eval_policy_all(
-                        envs=eval_env,  # dict[suite][task_id] -> vec_env
-                        policy=eval_policy_model,
-                        env_preprocessor=env_preprocessor,
-                        env_postprocessor=env_postprocessor,
-                        preprocessor=preprocessor,
-                        postprocessor=postprocessor,
-                        n_episodes=cfg.eval.n_episodes,
-                        videos_dir=cfg.output_dir / "eval" / f"videos_step_{step_id}",
-                        max_episodes_rendered=4,
-                        start_seed=cfg.seed,
-                        max_parallel_tasks=cfg.env.max_parallel_tasks,
-                        max_episode_steps=cfg.eval.max_episode_steps,
-                    )
-                # overall metrics (suite-agnostic)
-                aggregated = eval_info["overall"]
-
-                # optional: per-suite logging
-                for suite, suite_info in eval_info.items():
-                    logging.info("Suite %s aggregated: %s", suite, suite_info)
-
-                # meters/tracker
-                eval_metrics = {
-                    "avg_sum_reward": AverageMeter("∑rwrd", ":.3f"),
-                    "pc_success": AverageMeter("success", ":.1f"),
-                    "eval_s": AverageMeter("eval_s", ":.3f"),
-                }
-                eval_tracker = MetricsTracker(
-                    cfg.batch_size,
-                    dataset.num_frames,
-                    dataset.num_episodes,
-                    eval_metrics,
-                    initial_step=step,
-                    dp_world_size=parallel_dims.dp_world_size,
-                )
-                eval_tracker.eval_s = aggregated.pop("eval_s")
-                eval_tracker.avg_sum_reward = aggregated.pop("avg_sum_reward")
-                eval_tracker.pc_success = aggregated.pop("pc_success")
-                if trackio_logger:
-                    metrics_to_log = {**eval_tracker.to_dict(), **eval_info}
-                    trackio_logger.log_dict(metrics_to_log, step, mode="eval")
-                    trackio_logger.log_video(eval_info["overall"]["video_paths"][0], step, mode="eval")
-
-            accelerator.wait_for_everyone()
 
     if is_main_process():
         progbar.close()

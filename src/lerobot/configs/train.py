@@ -27,7 +27,6 @@ import draccus
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import HfHubHTTPError
 
-from lerobot import envs
 from lerobot.configs.accelerator import AcceleratorConfig, ActivationCheckpointingMode
 from lerobot.configs.parallelism import ParallelismConfig
 from lerobot.optim import LRSchedulerConfig, OptimizerConfig
@@ -125,7 +124,6 @@ def _migrate_legacy_rabc_fields(config: dict[str, Any]) -> dict[str, Any] | None
 @dataclass
 class TrainPipelineConfig(HubMixin):
     dataset: DatasetConfig
-    env: envs.EnvConfig | None = None
     policy: PreTrainedConfig | None = None
     reward_model: RewardModelConfig | None = None
     # Set `dir` to where you would like to save all of the run outputs. If you run another training session
@@ -326,10 +324,7 @@ class TrainPipelineConfig(HubMixin):
             )
 
         if not self.job_name:
-            if self.env is None:
-                self.job_name = f"{active_cfg.type}"
-            else:
-                self.job_name = f"{self.env.type}_{active_cfg.type}"
+            self.job_name = f"{active_cfg.type}"
 
         if not self.resume and isinstance(self.output_dir, Path) and self.output_dir.is_dir():
             raise FileExistsError(
@@ -426,12 +421,6 @@ class TrainPipelineConfig(HubMixin):
                 raise ValueError(
                     "Reward-model training is not supported under sharded training yet "
                     "(reward models declare no FSDP wrap units and have no sharded save path)."
-                )
-            if self.env is not None and self.env_eval_freq > 0:
-                raise ValueError(
-                    "In-training environment evaluation is not supported under sharded training "
-                    "(a rank-0-only rollout of a sharded model deadlocks on collectives); set "
-                    "--env_eval_freq=0 and evaluate with lerobot-eval on saved checkpoints."
                 )
             if self.optimizer is not None and self.optimizer.builds_multiple_optimizers:
                 raise ValueError("Multi-optimizer configs are not supported under sharded training.")

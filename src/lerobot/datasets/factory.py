@@ -81,7 +81,9 @@ def resolve_delta_timestamps(
         # conventions; matching `OBS_IMAGES` alone would silently give singular-key
         # datasets no image history at all.
         if policy_key.startswith(OBS_IMAGE):
-            indices = image_indices
+            # Policies can give every image key its own offsets (UniVTAC extension, Cosmos3 tactile streams).
+            per_key = getattr(cfg, "image_delta_indices_for_key", None)
+            indices = per_key(policy_key) if callable(per_key) else image_indices
             matched_image_keys.append(key)
         elif policy_key == OBS_STATE:
             indices = state_indices
