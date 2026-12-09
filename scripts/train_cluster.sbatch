@@ -63,6 +63,9 @@ case $TASK_NAME in
 esac
 TACTILE_STRIDE=${TACTILE_STRIDE:-5}
 TACTILE_STEPS=${TACTILE_STEPS:-6}
+# VIDEO_ATTENDS_TACTILE=1: the video tokens also attend to the tactile tokens (the attention of the first trainings,
+# run name _vidtac). Default: they do not, so the touch does not alter the video stream directly.
+VIDEO_ATTENDS_TACTILE=${VIDEO_ATTENDS_TACTILE:-0}
 # Joint state as input (UniVTAC): the 9 joint values of the [ee(7), joint(9)] state as a clean state action in front of
 # the actions. USE_STATE=0 trains without it (run name _nostate).
 USE_STATE=${USE_STATE:-1}
@@ -142,6 +145,7 @@ write_config() {
             echo "  tactile_future_steps: $TACTILE_STEPS"
             echo "  tactile_encoder_path: $TACTILE_CKPT"
             echo "  tactile_encoder_trainable: $([ "$tactile" = trainable ] && echo true || echo false)"
+            [ "$VIDEO_ATTENDS_TACTILE" = 1 ] || echo "  video_attends_tactile: false"
         fi
     } > "$out"
 }
@@ -180,7 +184,7 @@ fi
 
 # Run name (also the Slurm job name to use): <task>_tac-<none|frozen|trainable>. A setting that differs from
 # its default is appended (-s<tactile stride>x<steps>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
-# latent frames>, _lora, _<action preset>, _nostate, _<steps>k, _d<decay end>k); the full config is in the train_config.json of every checkpoint.
+# latent frames>, _lora, _<action preset>, _nostate, _vidtac, _<steps>k, _d<decay end>k); the full config is in the train_config.json of every checkpoint.
 if [ -z "${RUN_TAG:-}" ]; then
     RUN_TAG=${TASK_NAME}_tac-$TACTILE
     if [ "$TACTILE" != none ] && [ "$TACTILE_STRIDE-$TACTILE_STEPS" != 5-6 ]; then
@@ -192,6 +196,7 @@ if [ -z "${RUN_TAG:-}" ]; then
     if [ "$MODE" != full ]; then RUN_TAG+=_$MODE; fi
     if [ "$ACTION_PRESET" != absolute ]; then RUN_TAG+=_$ACTION_PRESET; fi
     if [ "$USE_STATE" != 1 ]; then RUN_TAG+=_nostate; fi
+    if [ "$TACTILE" != none ] && [ "$VIDEO_ATTENDS_TACTILE" = 1 ]; then RUN_TAG+=_vidtac; fi
     if [ "$STEPS" != 30000 ]; then RUN_TAG+=_$((STEPS / 1000))k; fi
     if [ "$DECAY_STEPS" != "$STEPS" ]; then RUN_TAG+=_d$((DECAY_STEPS / 1000))k; fi
 fi
