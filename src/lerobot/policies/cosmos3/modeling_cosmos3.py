@@ -525,7 +525,7 @@ class OmniMoTModel(nn.Module):
         batch_size, num_actions = packed_actions.shape[:2]
         plan = self.build_sequence_plan(video_grid_thw_gen, num_actions)
         clean = self.encode_clean(pixel_values_videos_gen, video_grid_thw_gen, packed_actions, plan)
-        clean.tactile = self.encode_tactile(tactile_images, plan, training=True)
+        clean.tactile = self.encode_tactile(tactile_images, plan, training=True, future_valid=tactile_future_valid)
         if noise is None:
             noise = FlowState(
                 torch.randn_like(clean.video_latents),
@@ -582,11 +582,19 @@ class OmniMoTModel(nn.Module):
             losses["tactile_loss"] = tactile_loss.detach()
         return loss, losses
 
-    def encode_tactile(self, tactile_images: Tensor | None, plan: SequencePlan, training: bool) -> Tensor | None:
+    def encode_tactile(
+        self,
+        tactile_images: Tensor | None,
+        plan: SequencePlan,
+        training: bool,
+        future_valid: Tensor | None = None,
+    ) -> Tensor | None:
         """
         The normalized tactile latents `[batch, frames, streams, tactile_latent_dim]` of the sequence plan: the
         current frame from the encoder, the future frames from the target encoder in training and zero for
-        sampling (only the current frame is given).
+        sampling (only the current frame is given). With `tactile_residual` the future frames are their change
+        from the current frame (both from the target encoder) divided by its RMS, see `TactileDeltaStats`; the
+        first training batches (`future_valid` `[batch, future frames]`: inside the episode) set the RMS.
         """
         if plan.tactile_condition_mask is None:
             return None
@@ -598,9 +606,27 @@ class OmniMoTModel(nn.Module):
             if tactile_images.shape[1] != num_frames:
                 raise ValueError(f"Expected {num_frames} tactile frames, got {tactile_images.shape[1]}.")
             future = self.network.encode_tactile(tactile_images[:, 1:], target=True)
+            if self.config.tactile_residual:
+                delta = future - self.network.encode_tactile(tactile_images[:, :1], target=True)
+                stats = self.network.tactile_delta_stats
+                if self.training:
+                    stats.update(delta, future_valid)
+                future = delta / stats.scale()[None, :, None]
         else:
             future = current.new_zeros(current.shape[0], num_frames - 1, *current.shape[2:])
         return torch.cat([current, future], dim=1)
+
+    def absolute_tactile(self, tactile: Tensor | None, tactile_images: Tensor | None) -> Tensor | None:
+        """
+        The tactile latents `[batch, frames, streams, latent]` of the sequence (current frame first) as absolute
+        latents: with `tactile_residual` the future frames are the current frame (target encoder) plus their change
+        times its RMS, the inverse of `encode_tactile`; otherwise unchanged.
+        """
+        if tactile is None or not self.config.tactile_residual or tactile.shape[1] < 2:
+            return tactile
+        current = self.network.encode_tactile(tactile_images[:, :1], target=True)
+        scale = self.network.tactile_delta_stats.scale()[None, :, None]
+        return torch.cat([tactile[:, :1], current + tactile[:, 1:] * scale], dim=1)
 
     def tactile_loss(
         self,
@@ -739,6 +765,8 @@ class OmniMoTModel(nn.Module):
         if tactile_static_future and clean.tactile is not None:
             future = clean.tactile.shape[1] - 1
             held = self.network.encode_tactile(tactile_images[:, :1], target=True)  # [B,1,S,L]
+            if self.config.tactile_residual:
+                held = torch.zeros_like(held)  # no change from the current frame
             tactile_inpaint = (held.expand(-1, future, -1, -1), noise.tactile[:, 1:])
 
         def velocity_fn(x_t: FlowState, timestep: Tensor) -> FlowState:
@@ -795,7 +823,7 @@ class OmniMoTModel(nn.Module):
                 rtc["state_rows"] = 1
         sampled = self.sample(velocity_fn, noisy, rtc=rtc, tactile_inpaint=tactile_inpaint)
         # The sampled tactile latents of the last chunk (current frame first), for analysis.
-        self.last_predicted_tactile = sampled.tactile
+        self.last_predicted_tactile = self.absolute_tactile(sampled.tactile, tactile_images)
         return self.unpack_actions(sampled.actions), sampled.video_latents
 
     def pack_actions(self, actions: Tensor, state: Tensor | None = None) -> Tensor:
@@ -1214,14 +1242,14 @@ class Cosmos3VFMNetwork(nn.Module):
     """
 
     # Modules kept in float32 whatever the policy dtype: the timestep embedding and the rotary embeddings.
-    _keep_in_fp32_modules = ["time_proj", "time_embedder", "rotary_emb", "rotary_pos_emb"]
+    _keep_in_fp32_modules = ["time_proj", "time_embedder", "rotary_emb", "rotary_pos_emb", "tactile_delta_stats"]
     # Action modules: trained at `optimizer_action_lr_multiplier` times the learning rate, not loaded with
     # `load_action_modules` false.
     _action_modules = ["action2llm", "llm2action", "action_modality_embed"]
     # Tactile modality (UniVTAC extension): the head modules train at the action learning rate multiplier, the
     # encoders at the learning rate. Missing from a base checkpoint, they keep their initialization.
     _tactile_head_modules = ["tactile2llm", "llm2tactile", "tactile_modality_embed", "tactile_stream_embed"]
-    _tactile_modules = _tactile_head_modules + ["tactile_encoder", "tactile_target_encoder"]
+    _tactile_modules = _tactile_head_modules + ["tactile_encoder", "tactile_target_encoder", "tactile_delta_stats"]
     # Generation pathway modules of the backbone (the native "moe_gen" modules and `k_norm_und_for_gen` of
     # Cosmos3 Edge), the only backbone modules that train with `train_gen_stream_only`.
     _gen_stream_modules = [
@@ -1268,6 +1296,8 @@ class Cosmos3VFMNetwork(nn.Module):
             self.llm2tactile = nn.Linear(hidden_size, latent_dim)
             self.tactile_modality_embed = ModalityEmbedding(hidden_size)
             self.tactile_stream_embed = nn.Parameter(torch.zeros(len(config.tactile_keys), hidden_size))
+            if config.tactile_residual and config.tactile_future_frames:
+                self.tactile_delta_stats = TactileDeltaStats(len(config.tactile_future_frames), latent_dim)
 
         self._init_weights()
         self._set_requires_grad()
@@ -1700,6 +1730,39 @@ class SinusoidalTimesteps(nn.Module):
     def forward(self, timesteps: Tensor) -> Tensor:
         freq = timesteps[:, None] * self.freq[None]  # [N,D/2]
         return torch.cat([torch.cos(freq), torch.sin(freq)], dim=-1)  # [N,D]
+
+
+class TactileDeltaStats(nn.Module):
+    """
+    RMS per future frame and latent channel `[frames, latent]` of the change of the tactile latents from the
+    current frame (`tactile_residual`), the scale of the residual tactile targets. The RMS, not the standard
+    deviation: no mean is removed, so zero stays "no change". It accumulates over the first `num_updates`
+    training batches, then stays fixed; the buffers are saved with the weights, so sampling uses the same scale.
+    """
+
+    def __init__(self, num_frames: int, latent_dim: int, num_updates: int = 100, min_scale: float = 1e-2):
+        super().__init__()
+        self.num_updates = num_updates
+        self.min_scale = min_scale
+        self.register_buffer("sq_sum", torch.zeros(num_frames, latent_dim))
+        self.register_buffer("count", torch.zeros(num_frames))
+        self.register_buffer("updates", torch.zeros((), dtype=torch.long))
+
+    @torch.no_grad()
+    def update(self, delta: Tensor, valid: Tensor | None) -> None:
+        """Add the changes `[batch, frames, streams, latent]` of the frames inside the episode, `valid` `[batch, frames]`."""
+        if int(self.updates) >= self.num_updates:
+            return
+        weights = delta.new_ones(delta.shape[:2]) if valid is None else valid.float()
+        self.sq_sum += (delta.float() ** 2 * weights[:, :, None, None]).sum(dim=(0, 2))
+        self.count += weights.sum(dim=0) * delta.shape[2]
+        self.updates += 1
+
+    def scale(self) -> Tensor:
+        """The RMS `[frames, latent]`, at least `min_scale`."""
+        if int(self.updates) == 0:
+            raise RuntimeError("TactileDeltaStats has no statistics: train with tactile_residual or load them.")
+        return (self.sq_sum / self.count.clamp(min=1)[:, None]).sqrt().clamp(min=self.min_scale)
 
 
 class ModalityEmbedding(nn.Module):
