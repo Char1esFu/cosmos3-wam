@@ -1553,11 +1553,20 @@ class Cosmos3VFMNetwork(nn.Module):
             num_tactile_tokens = tactile_embeds.shape[1]
             inputs_embeds_gen = torch.cat([inputs_embeds_gen, tactile_embeds], dim=1)
 
+        gen_key_allowed = None
+        if num_tactile_tokens and not self.config.video_attends_tactile:
+            # [gen queries, text | gen keys]: the video queries do not see the tactile keys (the stream ends with
+            # them).
+            text_len, gen_len = input_ids.shape[1], inputs_embeds_gen.shape[1]
+            gen_key_allowed = torch.ones(gen_len, text_len + gen_len, dtype=torch.bool, device=input_ids.device)
+            gen_key_allowed[: video_embeds.shape[1], text_len + gen_len - num_tactile_tokens :] = False
+
         outputs = self.mot_backbone.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             inputs_embeds_gen=inputs_embeds_gen,
+            gen_key_allowed=gen_key_allowed,
             pixel_values=pixel_values,
             pixel_values_videos=pixel_values_videos,
             image_grid_thw=image_grid_thw,
@@ -2088,6 +2097,7 @@ class MoTTextModelMixin:
         # args for deepstack
         visual_pos_masks: Tensor | None = None,
         deepstack_visual_embeds: list[Tensor] | None = None,
+        gen_key_allowed: Tensor | None = None,
         **kwargs,
     ) -> MoTModelOutput:
         """
@@ -2100,6 +2110,8 @@ class MoTTextModelMixin:
             inputs_embeds_gen: Generation embeddings (projected vision and action latents), `[batch, gen_len,
                 hidden_size]`.
             attention_mask_gen: Generation padding mask, `[batch, gen_len]`. All real when None.
+            gen_key_allowed: Boolean `[gen_len, text_len + gen_len]`, False where a generation query must not
+                attend to a key (on top of the padding). Every key allowed when None.
             visual_pos_masks: Positions of the image and video tokens in the understanding pathway, `[batch,
                 text_len]`.
             deepstack_visual_embeds: DeepStack features of the vision tower, one `[num_visual_tokens,
@@ -2142,6 +2154,8 @@ class MoTTextModelMixin:
             # Only read for the key length, dtype and device of the `[text | gen]` keys.
             encoder_hidden_states=inputs_embeds_gen.new_zeros(batch_size, text_len + gen_len, 1),
         )
+        if gen_key_allowed is not None:
+            bidirectional_mask_gen = restrict_mask(bidirectional_mask_gen, gen_key_allowed, batch_size)
 
         # One rotary table for `[text | gen]`, split per pathway.
         cos, sin = self.rotary_emb(inputs_embeds_gen, position_ids)
@@ -2182,6 +2196,23 @@ class MoTTextModelMixin:
         local_this = hidden_states[visual_pos_masks, :] + visual_embeds
         hidden_states[visual_pos_masks, :] = local_this
         return hidden_states
+
+
+def restrict_mask(mask: Tensor | None, allowed: Tensor, batch_size: int) -> Tensor:
+    """
+    A `[batch, 1, query_len, key_len]` attention mask of `create_bidirectional_mask` (None: no masking, boolean:
+    True attends, float: additive) further restricted to the True entries of `allowed` `[query_len, key_len]`.
+    """
+    allowed = allowed[None, None]  # [1,1,Q,K]
+    if mask is None:
+        return allowed.expand(batch_size, -1, -1, -1)
+    if mask.dim() != 4:
+        raise ValueError(
+            f"A query dependent attention mask needs a 4D mask (sdpa or eager attention), got {mask.dim()}D."
+        )
+    if mask.dtype == torch.bool:
+        return mask & allowed
+    return torch.where(allowed, mask, torch.finfo(mask.dtype).min)
 
 
 class MoTModelMixin:

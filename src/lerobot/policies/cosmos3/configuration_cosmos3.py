@@ -367,6 +367,10 @@ class Cosmos3Config(PreTrainedConfig):
     tactile_loss_weight: float = 10.0
     # Draw the tactile noise level separately, otherwise the tactile tokens share the noise level of the video.
     independent_tactile_schedule: bool = False
+    # Whether the video tokens attend to the tactile tokens. False keeps the tactile tokens out of the video
+    # stream (they still attend to the video, and the actions attend to both). True (the attention of the
+    # first trainings) keeps every generation token attending to every other.
+    video_attends_tactile: bool = True
     tactile_time_distribution: TimeDistribution = "logitnormal"
     tactile_training_shift: float = 1.0
     # Actions are zero padded to this width, the width of the action projections.
