@@ -66,6 +66,12 @@ TACTILE_STEPS=${TACTILE_STEPS:-6}
 # VIDEO_ATTENDS_TACTILE=1: the video tokens also attend to the tactile tokens (the attention of the first trainings,
 # run name _vidtac). Default: they do not, so the touch does not alter the video stream directly.
 VIDEO_ATTENDS_TACTILE=${VIDEO_ATTENDS_TACTILE:-0}
+# TACTILE_RESIDUAL=1: the future tactile frames are predicted as their change from the current frame, normalized per
+# frame offset and channel (run name -res after the tactile setting). Default: absolute latents.
+TACTILE_RESIDUAL=${TACTILE_RESIDUAL:-0}
+# TACTILE_LOSS_WEIGHT: weight of the tactile loss (empty: the config default, 10; run name -tw<weight>). The residual
+# targets are normalized to unit RMS, so their loss is far larger than that of the absolute latents.
+TACTILE_LOSS_WEIGHT=${TACTILE_LOSS_WEIGHT:-}
 # Joint state as input (UniVTAC): the 9 joint values of the [ee(7), joint(9)] state as a clean state action in front of
 # the actions. USE_STATE=0 trains without it (run name _nostate).
 USE_STATE=${USE_STATE:-1}
@@ -146,6 +152,8 @@ write_config() {
             echo "  tactile_encoder_path: $TACTILE_CKPT"
             echo "  tactile_encoder_trainable: $([ "$tactile" = trainable ] && echo true || echo false)"
             [ "$VIDEO_ATTENDS_TACTILE" = 1 ] || echo "  video_attends_tactile: false"
+            [ "$TACTILE_RESIDUAL" != 1 ] || echo "  tactile_residual: true"
+            [ -z "$TACTILE_LOSS_WEIGHT" ] || echo "  tactile_loss_weight: $TACTILE_LOSS_WEIGHT"
         fi
     } > "$out"
 }
@@ -183,13 +191,15 @@ if [ "$SMOKE" = 1 ]; then
 fi
 
 # Run name (also the Slurm job name to use): <task>_tac-<none|frozen|trainable>. A setting that differs from
-# its default is appended (-s<tactile stride>x<steps>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
+# its default is appended (-s<tactile stride>x<steps>, -res, -tw<tactile loss weight>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
 # latent frames>, _lora, _<action preset>, _nostate, _vidtac, _<steps>k, _d<decay end>k); the full config is in the train_config.json of every checkpoint.
 if [ -z "${RUN_TAG:-}" ]; then
     RUN_TAG=${TASK_NAME}_tac-$TACTILE
     if [ "$TACTILE" != none ] && [ "$TACTILE_STRIDE-$TACTILE_STEPS" != 5-6 ]; then
         RUN_TAG+=-s${TACTILE_STRIDE}x${TACTILE_STEPS}
     fi
+    if [ "$TACTILE" != none ] && [ "$TACTILE_RESIDUAL" = 1 ]; then RUN_TAG+=-res; fi
+    if [ "$TACTILE" != none ] && [ -n "$TACTILE_LOSS_WEIGHT" ]; then RUN_TAG+=-tw$TACTILE_LOSS_WEIGHT; fi
     if [ "$TASK_CONFIG-$EXPERT_DATA_NUM" != clean-100 ]; then RUN_TAG+=_$TASK_CONFIG-$EXPERT_DATA_NUM; fi
     if [ "$CHUNK_SIZE" != 50 ]; then RUN_TAG+=_c$CHUNK_SIZE; fi
     if [ "$VIDEO_STRIDE-$VIDEO_LATENT_FRAMES" != 5-2 ]; then RUN_TAG+=_s${VIDEO_STRIDE}_k$VIDEO_LATENT_FRAMES; fi

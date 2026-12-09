@@ -371,6 +371,10 @@ class Cosmos3Config(PreTrainedConfig):
     # stream (they still attend to the video, and the actions attend to both). True (the attention of the
     # first trainings) keeps every generation token attending to every other.
     video_attends_tactile: bool = True
+    # Predict the future tactile frames as changes from the current frame, target(t + offset) - target(t), divided
+    # per frame offset and latent channel by their RMS (accumulated over the first training batches and saved with
+    # the weights), instead of as absolute latents. A zero prediction is then "touch stays as it is".
+    tactile_residual: bool = False
     tactile_time_distribution: TimeDistribution = "logitnormal"
     tactile_training_shift: float = 1.0
     # Actions are zero padded to this width, the width of the action projections.
