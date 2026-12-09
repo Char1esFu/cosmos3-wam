@@ -27,8 +27,15 @@ cosmos3_tactile_mask: none
 # gets the same inputs either way.
 cosmos3_debug: true
 cosmos3_replan_every: 10
+# Tactile-error replanning (rtc or chunk; env COSMOS3_TACTILE_REPLAN_E overrides; null = off): after the first predicted
+# tactile frame (+5) is executed, MSE(predicted latent, observed latent) > this value drops the rest of the chunk and
+# samples the next one at once without RTC guidance (-tacreplan{e}). 0.5 for insert_hole from its stride-5 evals.
+cosmos3_tactile_replan_e: null
 cosmos3_rtc_max_guidance_weight: 10.0
 cosmos3_rtc_schedule: LINEAR
+# RTC only (env COSMOS3_RTC_GUIDE_STEPS overrides; null = all): the first n actions of the previous chunk's unexecuted
+# rest guide the next chunk, weights 1 - i/(n+1) for i = 1..n (LINEAR), 0 after (-rtc{replan}-g{n}).
+cosmos3_rtc_guide_steps: null
 cosmos3_ensemble_first_n: 20
 cosmos3_ensemble_k: 0.01
 # Weights in bfloat16 (as the Cosmos3-Edge base). Sampling: null keeps the checkpoint config's (unipc, 30 steps);
