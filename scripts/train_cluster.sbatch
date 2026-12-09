@@ -74,6 +74,10 @@ ACTION_PRESET=${ACTION_PRESET:-absolute}
 SAMPLER=${SAMPLER:-}
 NUM_INFERENCE_STEPS=${NUM_INFERENCE_STEPS:-}
 STEPS=${STEPS:-30000}
+# Step at which the linear decay reaches zero (default: STEPS). The native recipes put it far beyond the
+# training length (decay end 16000 iterations for 2000-5000 iterations), so the learning rate stays high.
+DECAY_STEPS=${DECAY_STEPS:-$STEPS}
+SAVE_FREQ=${SAVE_FREQ:-5000}  # checkpoint (raw and EMA weights, optimizer state) every SAVE_FREQ steps
 SMOKE=${SMOKE:-0}
 SMOKE_STEPS=${SMOKE_STEPS:-30}
 SMOKE_RUNS=${SMOKE_RUNS:-"16:50:full:5:2:none 16:50:full:5:2:frozen 16:50:full:5:2:trainable"}
@@ -176,7 +180,7 @@ fi
 
 # Run name (also the Slurm job name to use): <task>_tac-<none|frozen|trainable>. A setting that differs from
 # its default is appended (-s<tactile stride>x<steps>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
-# latent frames>, _lora, _<action preset>, _nostate); the full config is in the train_config.json of every checkpoint.
+# latent frames>, _lora, _<action preset>, _nostate, _<steps>k, _d<decay end>k); the full config is in the train_config.json of every checkpoint.
 if [ -z "${RUN_TAG:-}" ]; then
     RUN_TAG=${TASK_NAME}_tac-$TACTILE
     if [ "$TACTILE" != none ] && [ "$TACTILE_STRIDE-$TACTILE_STEPS" != 5-6 ]; then
@@ -188,6 +192,8 @@ if [ -z "${RUN_TAG:-}" ]; then
     if [ "$MODE" != full ]; then RUN_TAG+=_$MODE; fi
     if [ "$ACTION_PRESET" != absolute ]; then RUN_TAG+=_$ACTION_PRESET; fi
     if [ "$USE_STATE" != 1 ]; then RUN_TAG+=_nostate; fi
+    if [ "$STEPS" != 30000 ]; then RUN_TAG+=_$((STEPS / 1000))k; fi
+    if [ "$DECAY_STEPS" != "$STEPS" ]; then RUN_TAG+=_d$((DECAY_STEPS / 1000))k; fi
 fi
 OUTPUT_DIR=${OUTPUT_DIR:-$ROOT/outputs/cosmos3_${RUN_TAG}}
 
@@ -213,6 +219,6 @@ if [ "${RESUME:-0}" = 1 ]; then
 fi
 train "$BATCH_SIZE" "$CHUNK_SIZE" "$MODE" "$VIDEO_STRIDE" "$VIDEO_LATENT_FRAMES" "$TACTILE" \
     --output_dir="$OUTPUT_DIR" --job_name="cosmos3_${RUN_TAG}" \
-    --steps="$STEPS" --policy.scheduler_decay_steps="$STEPS" \
-    --ema.type=power --ema.sigma_rel=0.1 --save_freq=5000 \
+    --steps="$STEPS" --policy.scheduler_decay_steps="$DECAY_STEPS" \
+    --ema.type=power --ema.sigma_rel=0.1 --save_freq="$SAVE_FREQ" \
     --trackio.enable=true --trackio.project="$TRACKIO_PROJECT" "$@"
