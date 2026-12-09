@@ -6,6 +6,9 @@ to it over HTTP; `_Cosmos3LocalPolicy` runs in the server.
 
 Checkpoint: `cosmos3_ckpt_root/{task}_{TRAIN_CONFIG}` (a lerobot `pretrained_model` dir), e.g.
 `TRAIN_CONFIG=tac-trainable` -> ~/proj/cosmos3-wam/ckpt/put_bottle_in_shelf_tac-trainable. A `ckpt_dir` arg overrides it.
+`--ckpt <step>[-ema]` of eval_policy.py picks another checkpoint of the run, from its subdirectory named by the
+6-digit step (`--ckpt 20000-ema` -> .../put_bottle_in_shelf_tac-trainable/020000-ema, run tag
+`{TRAIN_CONFIG}-020000-ema-...`).
 
 Execution (`cosmos3_execution`, env COSMOS3_EXECUTION):
 - chunk: the first `cosmos3_replan_every` actions of each chunk, then the next chunk (run tag `{TRAIN_CONFIG}-replan{n}`).
@@ -13,6 +16,12 @@ Execution (`cosmos3_execution`, env COSMOS3_EXECUTION):
   synchronous, inference delay 0; run tag `-rtc{n}`).
 - ensemble: a chunk every step, the action the weighted mean of the predictions of the last `cosmos3_ensemble_first_n`
   chunks for this step, weights exp(-k * i) from the oldest (FTP-1's temporal ensemble; run tag `-ens{n}`).
+Tactile-error replanning (`cosmos3_tactile_replan_e`, env COSMOS3_TACTILE_REPLAN_E; rtc or chunk, off when null): after the
+first predicted tactile frame (+5 for the stride-5 models) is executed, its predicted latent is compared with the
+latent of the observed tactile images (MSE over streams x latent, target encoder as the training targets). If the
+error exceeds the value, the rest of the chunk is dropped and the next chunk is sampled at once without RTC guidance
+(the previous chunk was planned for a touch that did not happen); otherwise the chunk runs to `cosmos3_replan_every`
+as usual (run tag suffix `-tacreplan{e}`).
 Tactile ablation (`cosmos3_tactile_mask`, env COSMOS3_TACTILE_MASK) of a model trained with touch:
 - none: the tactile images as observed.
 - static: the tactile images held at the first observation of the episode (run tag suffix `-tacstatic`): the touch
@@ -39,6 +48,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -72,6 +82,24 @@ def _train_config_name(args: dict) -> str:
     return args.get("train_config_name") or os.environ.get("TRAIN_CONFIG") or "tac-trainable"
 
 
+SUPPORTS_CKPT_ARG = True  # eval_policy.py --ckpt
+
+
+def _ckpt_name(args: dict) -> str | None:
+    """Name of the checkpoint of `--ckpt <step>[-ema]` (20000-ema -> 020000-ema), None without it."""
+    if args.get("ckpt") is None:
+        return None
+    match = re.fullmatch(r"(\d+)(-ema)?", str(args["ckpt"]))
+    if match is None:
+        raise ValueError(f"--ckpt {args['ckpt']!r} is not <step> or <step>-ema")
+    return f"{int(match[1]):06d}{match[2] or ''}"
+
+
+def _weights_tag(args: dict) -> str:
+    name = _ckpt_name(args)
+    return _train_config_name(args) + (f"-{name}" if name else "")
+
+
 EXECUTION_MODES = ("chunk", "rtc", "ensemble")
 TACTILE_MASKS = {"none": "", "static": "-tacstatic", "static_all": "-tacstaticall", "drop": "-tacdrop"}
 
@@ -91,6 +119,19 @@ def _execution(args: dict) -> str:
     if mode not in EXECUTION_MODES:
         raise ValueError(f"cosmos3_execution={mode!r} is not one of {EXECUTION_MODES}")
     return mode
+
+
+def _tactile_replan_e(args: dict) -> float | None:
+    """COSMOS3_TACTILE_REPLAN_E overrides cosmos3_tactile_replan_e; None (off) when unset, empty or 0."""
+    value = os.environ.get("COSMOS3_TACTILE_REPLAN_E") or _deploy_cfg(args).get("cosmos3_tactile_replan_e")
+    return float(value) if value not in (None, "") and float(value) > 0 else None
+
+
+def _rtc_guide_steps(args: dict) -> int | None:
+    """COSMOS3_RTC_GUIDE_STEPS overrides cosmos3_rtc_guide_steps: how many actions of the previous chunk's unexecuted
+    rest guide the next chunk (weights 1 - i/(n+1)); None (unset, empty or 0) = all of them."""
+    value = os.environ.get("COSMOS3_RTC_GUIDE_STEPS") or _deploy_cfg(args).get("cosmos3_rtc_guide_steps")
+    return int(value) if value not in (None, "") and int(value) > 0 else None
 
 
 def _ensemble_first_n(args: dict) -> int:
@@ -117,9 +158,13 @@ def get_run_tag(args: dict) -> str:
     """Name of the eval result dir: the checkpoint, plus the execution mode and the tactile ablation."""
     mode = _execution(args)
     if mode == "ensemble":
-        tag = f"{_train_config_name(args)}-ens{_ensemble_first_n(args)}"
+        tag = f"{_weights_tag(args)}-ens{_ensemble_first_n(args)}"
     else:
-        tag = f"{_train_config_name(args)}-{'rtc' if mode == 'rtc' else 'replan'}{_replan_every(args)}"
+        tag = f"{_weights_tag(args)}-{'rtc' if mode == 'rtc' else 'replan'}{_replan_every(args)}"
+        if mode == "rtc" and _rtc_guide_steps(args) is not None:
+            tag += f"-g{_rtc_guide_steps(args)}"
+        if _tactile_replan_e(args) is not None:
+            tag += f"-tacreplan{_tactile_replan_e(args):g}"
     return tag + TACTILE_MASKS[_tactile_mask(args)]
 
 
@@ -133,7 +178,9 @@ def _resolve_ckpt_dir(args: dict) -> Path:
     if args.get("ckpt_dir"):
         return Path(args["ckpt_dir"]).expanduser()
     root = Path(_deploy_cfg(args).get("cosmos3_ckpt_root") or _DEFAULT_ROOT / "ckpt").expanduser()
-    return root / f"{args['task_name']}_{_train_config_name(args)}"
+    run_dir = root / f"{args['task_name']}_{_train_config_name(args)}"
+    name = _ckpt_name(args)
+    return run_dir / name if name else run_dir
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +211,7 @@ class _Cosmos3LocalPolicy:
         self.device = torch.device(args.get("device", "cuda"))
         ckpt_dir = _resolve_ckpt_dir(args)
         if not (ckpt_dir / "model.safetensors").exists():
-            raise FileNotFoundError(f"Cosmos3 checkpoint not found: {ckpt_dir} (set TRAIN_CONFIG or ckpt_dir)")
+            raise FileNotFoundError(f"Cosmos3 checkpoint not found: {ckpt_dir} (set TRAIN_CONFIG, --ckpt or ckpt_dir)")
         print(f"[cosmos3] loading {ckpt_dir}", flush=True)
 
         config = PreTrainedConfig.from_pretrained(str(ckpt_dir))
@@ -201,6 +248,18 @@ class _Cosmos3LocalPolicy:
             )
         self._prev_chunk = None  # last chunk in model (normalized) space, for RTC
         self._prev_anchor = None  # the joint state that chunk is relative to (relative actions)
+        self._executed = 0  # actions of the last chunk executed so far
+        self.tactile_replan_e = _tactile_replan_e(args) if self.execution != "ensemble" else None
+        self.rtc_guide_steps = _rtc_guide_steps(args)
+        self._tac_pred = None  # predicted tactile latent [streams, latent] at the check offset of the last chunk
+        if self.tactile_replan_e is not None:
+            future = list(config.tactile_future_frames) if config.tactile_keys else []
+            if not future or self.tactile_mask != "none":
+                raise ValueError("cosmos3_tactile_replan_e needs a checkpoint that predicts future touch, unmasked")
+            self._check_offset = future[0]
+            self._check_index = list(config.tactile_frame_offsets).index(self._check_offset)
+            if self._check_offset >= self.replan_every:
+                raise ValueError(f"tactile check at +{self._check_offset} is not before the replan at {self.replan_every}")
         self._history: list[tuple[Any, int]] = []  # (absolute chunk, step it was predicted at), for the ensemble
         self._step = 0
         self.config = config
@@ -282,13 +341,18 @@ class _Cosmos3LocalPolicy:
         t0 = time.time()
         kwargs = {"tactile_static_future": self.tactile_mask == "static_all", "tactile_drop": self.tactile_mask == "drop"}
         if rtc and self._prev_chunk is not None:
-            left_over = self._prev_chunk[:, self.replan_every :]
+            left_over = self._prev_chunk[:, self._executed :]
             if self._relative is not None:
                 left_over = self._reanchor(left_over, anchor)
-            kwargs.update(inference_delay=0, prev_chunk_left_over=left_over, execution_horizon=left_over.shape[1])
+            horizon = left_over.shape[1] if self.rtc_guide_steps is None else min(self.rtc_guide_steps, left_over.shape[1])
+            kwargs.update(inference_delay=0, prev_chunk_left_over=left_over, execution_horizon=horizon)
         with torch.no_grad():  # the RTC processor enables grad internally for its (network-free) correction
             raw_chunk = self.model.predict_action_chunk(batch, **kwargs)
         self._prev_chunk, self._prev_anchor = raw_chunk.detach(), anchor
+        self._executed = 0
+        if self.tactile_replan_e is not None:  # [1, frames, streams, latent], the current frame first
+            predicted = self.model.model.last_predicted_tactile[0, self._check_index]
+            self._tac_pred = predicted.to(torch.float16).float().cpu().numpy()
         chunk = self.post(raw_chunk)  # unnormalized, absolute (relative actions plus the anchor)
         if self.debug:
             self._debug["chunk"] = torch.as_tensor(chunk, dtype=torch.float32).reshape(-1, chunk.shape[-1]).cpu().numpy()
@@ -335,13 +399,28 @@ class _Cosmos3LocalPolicy:
             weights = np.exp(-self.ensemble_k * np.arange(len(candidates), dtype=np.float32))
             self._step += 1
             return (candidates * (weights / weights.sum())[:, None]).sum(axis=0)
+        guided = self.use_rtc
+        if self.tactile_replan_e is not None and self._queue and self._executed == self._check_offset:
+            observed = self._debug.get("obs_tactile")
+            if observed is None:
+                observed = self._observed_tactile_latent(observation)
+            error = float(((self._tac_pred - observed.astype(np.float32)) ** 2).mean())
+            replan = error > self.tactile_replan_e
+            if self.debug:
+                self._debug["tac_check_e"] = np.float32(error)
+                self._debug["tac_replan"] = np.int8(replan)
+            if replan:  # the chunk was planned for a touch that did not happen: drop it, sample unguided now
+                self._queue.clear()
+                guided = False
         if not self._queue:
-            self._queue.extend(self._predict(observation, rtc=self.use_rtc)[: self.replan_every])
+            self._queue.extend(self._predict(observation, rtc=guided)[: self.replan_every])
+        self._executed += 1
         return self._queue.popleft()
 
     def reset(self):
         self._queue.clear()
-        self._prev_chunk = self._prev_anchor = None
+        self._prev_chunk = self._prev_anchor = self._tac_pred = None
+        self._executed = 0
         self._history, self._step = [], 0
         self._held_tactile = {}
         self._debug = {}
