@@ -26,14 +26,49 @@ chunk towards the unexecuted rest of the previous one.
 ## Code
 
 `src/lerobot` is a trimmed copy of [LeRobot](https://github.com/huggingface/lerobot) (Apache-2.0, see
-`LICENSE`) at commit `fe1c545`, keeping the training stack and the `cosmos3` policy. Changes against it:
+`LICENSE`) at commit `fe1c545`, keeping the training stack and the `cosmos3` policy. Against it, 15 files are
+modified and 2 added (lines added / removed); everything else kept in `src/lerobot` is unchanged:
 
-- `policies/cosmos3`: video clip decoupled from the action chunk (`video_stride`, `video_latent_frames`);
-  the tactile modality (`tactile_cosmos3.py`, `tactile_*` options); Real-Time Chunking of the action sampler.
-- `datasets/factory.py`: per image key frame offsets (`image_delta_indices_for_key`), so the tactile streams
-  load their own frames and the other images only the current one.
-- Removed: the other policies, robots, teleoperators, motors, cameras, simulation environments and in-training
-  environment evaluation, and the CLI tools other than `lerobot-train`.
+```
+src/lerobot/
+├── policies/
+│   ├── cosmos3/
+│   │   ├── modeling_cosmos3.py        +486 / -38  video clip decoupled from the action chunk; tactile tokens in the
+│   │   │                                          generation pathway (loss, sampling, attention mask); RTC guidance;
+│   │   │                                          state action
+│   │   ├── configuration_cosmos3.py   +161 / -13  video_stride / video_latent_frames, tactile_*, action presets,
+│   │   │                                          use_state, quantile eps / clip, z-score clip
+│   │   ├── processor_cosmos3.py       +168 / -8   joint state step, per-layout action statistics, prompt of the clip
+│   │   ├── tactile_cosmos3.py         new (74)    UniVTAC tactile encoder wrapper
+│   │   └── action_presets.py          new (32)    absolute | ftp1 action representation
+│   ├── __init__.py                    +7 / -73    imports of the removed policies dropped, RTC helpers exported
+│   └── factory.py                     +3 / -16    policy features from the dataset only (no sim env)
+├── processor/
+│   ├── normalize_processor.py         +23 / -3    quantile eps and clip, z-score clip (openpi / FTP-1 style)
+│   ├── factory.py                     +9 / -1     passes those options to the normalizer
+│   └── __init__.py                    +0 / -24    imports of the removed processors dropped
+├── datasets/
+│   └── factory.py                     +3 / -1     per image key frame offsets (image_delta_indices_for_key)
+├── scripts/
+│   └── lerobot_train.py               +0 / -79    in-training environment evaluation removed
+├── configs/
+│   ├── train.py                       +1 / -12    env config removed
+│   └── __init__.py                    +1 / -1     docstring
+├── common/
+│   ├── __init__.py                    +0 / -1     import of the removed control_utils dropped
+│   └── trackio_utils.py               +0 / -2     same
+└── utils/
+    └── __init__.py                    +1 / -1     docstring
+```
+
+Removed (71 files and directories): the other 28 policies (and `policies/pi_gemma.py`), `robots`, `teleoperators`,
+`motors`, `cameras`, `envs`, `sim`, `rl`, `rollout`, `inference`, `remote_inference`, `transport`, `env_server`,
+`annotations`, `data_processing`, `templates`, `common/control_utils.py`, `configs/eval.py`, the gym and HIL
+processors, and the CLI scripts other than `lerobot-train`.
+
+Outside `src/lerobot` (ours): `scripts/` (cluster training), `univtac_eval/` (deploy files copied to
+`UniVTAC/policy/cosmos3`), `utils/` (checkpoint fetch, eval queue, `prediction_eval.py` for the tactile prediction
+error of evaluations).
 
 ## Setup (NHR alex)
 
@@ -67,3 +102,6 @@ Measured on one A40 (put_bottle_in_shelf, batch 16, bf16, gradient checkpointing
 ## Evaluate
 
 See `univtac_eval/README.md`.
+
+`utils/` (run on the evaluation machine): `fetch_ckpt.sh` copies a checkpoint from the cluster, converted to
+bfloat16 by `to_bf16.py`; `eval_queue.sh` evaluates several checkpoints one after the other.
