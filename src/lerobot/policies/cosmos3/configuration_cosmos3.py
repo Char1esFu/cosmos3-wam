@@ -356,6 +356,21 @@ class Cosmos3Config(PreTrainedConfig):
     tactile_future_stride: int = 5
     tactile_future_steps: int = 6
     tactile_future_offsets: list[int] | None = None
+    # Closed-loop tactile window (UniVTAC extension, docs/closed_loop_tactile_plan.md). At a replanning, the latents
+    # the previous plan predicted for the frames of `tactile_pred_offsets` (dataset frame offsets <= 0) are given as
+    # clean condition tokens next to the observed history, with a learned slot embedding (zero initialized) that
+    # tells them apart from observations. The previous plan is the one made `tactile_pred_from` frames earlier, so
+    # `tactile_pred_from + offset` must be a predicted future offset. Training fills the slots with the model's own
+    # prediction from the observation `tactile_pred_from` frames earlier (no gradient, `tactile_pred_self_steps`
+    # sampling steps) in a fraction `tactile_pred_self_p` of the steps after `tactile_pred_self_warmup` steps, and
+    # otherwise with the target latents of the frames interpolated towards noise at a level drawn in
+    # [0, `tactile_pred_noise_max`]. Empty `tactile_pred_offsets` (default) keeps the model without these tokens.
+    tactile_pred_offsets: list[int] = field(default_factory=list)
+    tactile_pred_from: int = 10
+    tactile_pred_self_p: float = 0.0
+    tactile_pred_self_steps: int = 4
+    tactile_pred_self_warmup: int = 2000
+    tactile_pred_noise_max: float = 0.5
     tactile_encoder_path: str | None = None  # UniVTAC checkpoint (best.pth)
     tactile_backbone: str = "resnet18"
     tactile_latent_dim: int = 512
@@ -598,6 +613,18 @@ class Cosmos3Config(PreTrainedConfig):
             offsets = self.tactile_future_frames
             if any(offset < 1 for offset in offsets) or len(set(offsets)) != len(offsets):
                 raise ValueError(f"tactile future offsets must be distinct and > 0, got {offsets}.")
+            pred = list(self.tactile_pred_offsets)
+            if pred:
+                if max(pred) > 0 or len(set(pred)) != len(pred):
+                    raise ValueError(f"tactile_pred_offsets must be distinct and <= 0, got {pred}.")
+                missing = [o for o in pred if self.tactile_pred_from + o not in offsets]
+                if missing:
+                    raise ValueError(
+                        f"tactile_pred_offsets {missing} + tactile_pred_from={self.tactile_pred_from} are not predicted "
+                        f"future offsets {offsets}."
+                    )
+                if not 0.0 <= self.tactile_pred_self_p <= 1.0 or not 0.0 <= self.tactile_pred_noise_max <= 1.0:
+                    raise ValueError("tactile_pred_self_p and tactile_pred_noise_max must be in [0, 1].")
         if not 0.0 <= self.cfg_dropout_rate <= 1.0:
             raise ValueError(f"cfg_dropout_rate={self.cfg_dropout_rate} is outside [0, 1].")
 
@@ -694,13 +721,43 @@ class Cosmos3Config(PreTrainedConfig):
         """The leading clean tactile frames of `tactile_frame_offsets`; the last of them is the current frame."""
         return len(self.tactile_history_offsets)
 
+    @property
+    def num_tactile_pred_frames(self) -> int:
+        """Clean tokens of the previous plan's predictions (`tactile_pred_offsets`), in front of the history."""
+        return len(self.tactile_pred_offsets) if self.tactile_keys else 0
+
+    @property
+    def num_tactile_clean_frames(self) -> int:
+        """Leading clean frames of the tactile token sequence: the predicted slots, then the observed history."""
+        return self.num_tactile_pred_frames + self.num_tactile_condition_frames
+
+    @property
+    def tactile_token_frame_offsets(self) -> list[int]:
+        """Dataset frame offset of every tactile token frame: the predicted slots, the history, the future."""
+        return list(self.tactile_pred_offsets) + self.tactile_frame_offsets
+
+    @property
+    def tactile_load_offsets(self) -> list[int]:
+        """Tactile frames a training sample loads: the history and future frames, plus the frames of the predicted
+        slots (their target latents fill the slots when no self-generated prediction is used)."""
+        return sorted(set(self.tactile_frame_offsets) | set(self.tactile_pred_offsets))
+
+    def prev_observation_delta_indices_for_key(self, key: str) -> list[int] | None:
+        """Frame offsets of the observation `tactile_pred_from` frames earlier (an observation as the deploy sees it,
+        relative to that frame): the current camera frame, the tactile history and the frames of the predicted slots."""
+        if key in self.tactile_keys:
+            return sorted(set(self.tactile_history_offsets) | set(self.tactile_pred_offsets))
+        if self.input_features and key in self.input_features:
+            return [0]
+        return None
+
     def image_delta_indices_for_key(self, key: str) -> list[int] | None:
         """
         Frame offsets of one image key of the dataset: the clip for the cameras of the canvas, the tactile offsets
         for `tactile_keys`, None (current frame only) for the image keys the policy does not use.
         """
         if key in self.tactile_keys:
-            return self.tactile_frame_offsets
+            return self.tactile_load_offsets
         if self.input_features and key in self.input_features:
             return self.video_frame_offsets
         return None

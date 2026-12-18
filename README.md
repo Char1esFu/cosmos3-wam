@@ -41,7 +41,8 @@ src/lerobot/
 │   │   │                                          use_state, quantile eps / clip, z-score clip
 │   │   ├── processor_cosmos3.py       +168 / -8   joint state step, per-layout action statistics, prompt of the clip
 │   │   ├── tactile_cosmos3.py         new (74)    UniVTAC tactile encoder wrapper
-│   │   └── action_presets.py          new (32)    absolute | ftp1 action representation
+│   │   ├── action_presets.py          new (32)    absolute | ftp1 action representation
+│   │   └── prev_observation.py        new (63)    closed-loop tactile window: the observation k frames earlier
 │   ├── __init__.py                    +7 / -73    imports of the removed policies dropped, RTC helpers exported
 │   └── factory.py                     +3 / -16    policy features from the dataset only (no sim env)
 ├── processor/
@@ -51,7 +52,8 @@ src/lerobot/
 ├── datasets/
 │   └── factory.py                     +3 / -1     per image key frame offsets (image_delta_indices_for_key)
 ├── scripts/
-│   └── lerobot_train.py               +0 / -79    in-training environment evaluation removed
+│   └── lerobot_train.py               +10 / -79   in-training environment evaluation removed; the earlier
+│                                                  observation of the closed-loop tactile window preprocessed
 ├── configs/
 │   ├── train.py                       +1 / -12    env config removed
 │   └── __init__.py                    +1 / -1     docstring

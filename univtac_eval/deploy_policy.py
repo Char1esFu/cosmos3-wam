@@ -283,6 +283,11 @@ class _Cosmos3LocalPolicy:
                 raise ValueError(f"tactile check at +{self._check_offset} is not before the replan at {self.replan_every}")
         self._history: list[tuple[Any, int]] = []  # (absolute chunk, step it was predicted at), for the ensemble
         self._step = 0
+        # Closed-loop tactile window: the frames whose previous-plan prediction goes back into the next plan.
+        self._pred_offsets = list(getattr(config, "tactile_pred_offsets", None) or []) if config.tactile_keys else []
+        self._t = -1  # steps of the episode so far (one action per step), the current one included
+        self._plan_pred = self._plan_step = None  # the last plan's tactile latents [1 + future, streams, latent], its step
+        self._pred_age_warned = False
         self.config = config
         t0 = time.time()
         self.model = Cosmos3EdgePolicy.from_pretrained(str(ckpt_dir), config=config).to(self.device).eval()
@@ -339,8 +344,8 @@ class _Cosmos3LocalPolicy:
         Keep the tactile frames of every step for a model with `tactile_history_offsets`. Before the first step the
         history is the first frame, as the dataset pads the windows that start before the episode.
         """
-        offsets = self.config.tactile_history_offsets
-        if not self.config.tactile_keys or list(offsets) == [0]:
+        offsets = list(self.config.tactile_history_offsets) + self._pred_offsets
+        if not self.config.tactile_keys or offsets == [0]:
             return
         for key in self.config.tactile_keys:
             img = self._image(observation, key)
@@ -392,6 +397,8 @@ class _Cosmos3LocalPolicy:
             torch.cuda.synchronize()
         t0 = time.time()
         kwargs = {"tactile_static_future": self.tactile_mask == "static_all", "tactile_drop": self.tactile_mask == "drop"}
+        if self._pred_offsets:
+            kwargs["tactile_pred_latents"] = self._pred_slot_latents()
         if rtc and self._prev_chunk is not None:
             left_over = self._prev_chunk[:, self._executed :]
             if self._relative is not None:
@@ -401,6 +408,8 @@ class _Cosmos3LocalPolicy:
         with torch.no_grad():  # the RTC processor enables grad internally for its (network-free) correction
             raw_chunk = self.model.predict_action_chunk(batch, **kwargs)
         self._prev_chunk, self._prev_anchor = raw_chunk.detach(), anchor
+        if self._pred_offsets:
+            self._plan_pred, self._plan_step = self.model.model.last_predicted_tactile[0], self._t
         self._executed = 0
         if self.tactile_replan_e is not None:  # [1, frames, streams, latent], the current frame first
             predicted = self.model.model.last_predicted_tactile[0, self._check_index]
@@ -430,6 +439,35 @@ class _Cosmos3LocalPolicy:
             print(f"[cosmos3] chunk {len(self.chunk_times)}: {self.chunk_times[-1]:.2f}s", flush=True)
         return torch.as_tensor(chunk, dtype=torch.float32).reshape(-1, chunk.shape[-1]).cpu().numpy()
 
+    def _pred_slot_latents(self):
+        """
+        The closed-loop predicted slots `[1, slots, streams, latent]` for the plan at this step: for the frame t + j of
+        every offset j, the last plan's prediction of that frame when it predicted it, else (first plan of the episode,
+        or a frame the last plan did not cover) the observed latent of the frame (target encoder, as a perfect
+        prediction). Training puts the plan `tactile_pred_from` steps back; other replanning intervals shift the age.
+        """
+        import torch
+
+        future = list(self.config.tactile_future_frames)
+        slots, from_plan = [], []
+        for j in self._pred_offsets:
+            latent = None
+            if self._plan_pred is not None and (self._t + j - self._plan_step) in future:
+                latent = self._plan_pred[future.index(self._t + j - self._plan_step) + 1]
+            from_plan.append(latent is not None)
+            if latent is None:
+                images = torch.stack([self._tactile_history[key][j - 1] for key in self.config.tactile_keys])
+                with torch.no_grad():
+                    latent = self.model.model.network.encode_tactile(images[None, None], target=True)[0, 0]
+            slots.append(latent.float())
+        if self._plan_pred is not None and self._t - self._plan_step != self.config.tactile_pred_from and not self._pred_age_warned:
+            print(f"[cosmos3] predicted slots come from the plan {self._t - self._plan_step} steps back, trained with "
+                  f"{self.config.tactile_pred_from}", flush=True)
+            self._pred_age_warned = True
+        if self.debug:
+            self._debug["pred_slots_from_plan"] = np.array(from_plan, dtype=np.int8)
+        return torch.stack(slots)[None]
+
     def _observed_tactile_latent(self, observation: dict):
         """The tactile latent `[streams, latent]` of the observed images (target encoder, as the training targets)."""
         import torch
@@ -446,6 +484,7 @@ class _Cosmos3LocalPolicy:
 
     def get_action(self, observation: dict, instruction: str | None = None) -> np.ndarray:
         self._debug = {}
+        self._t += 1
         self._record_tactile_history(observation)
         if self.debug and self.config.tactile_keys:
             self._debug["obs_tactile"] = self._observed_tactile_latent(observation)  # as observed, unmasked
@@ -480,6 +519,7 @@ class _Cosmos3LocalPolicy:
         self._prev_chunk = self._prev_anchor = self._tac_pred = None
         self._executed = 0
         self._history, self._step = [], 0
+        self._t, self._plan_pred, self._plan_step = -1, None, None
         self._held_tactile = {}
         self._tactile_history = {}
         self._debug = {}

@@ -269,20 +269,109 @@ class Cosmos3Policy(PreTrainedPolicy):
         training, its condition frames at inference) and the validity of the future frames `[batch, future]`
         (False past the episode end), None without tactile streams.
         """
+        images, valid, _ = self.prepare_tactile_window(batch)
+        return images, valid
+
+    def prepare_tactile_window(
+        self, batch: dict[str, Tensor], loaded_offsets: list[int] | None = None
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+        """
+        `prepare_tactile` plus the images of the frames of the closed-loop predicted slots `[batch, slots, streams, 3,
+        H, W]` (None without slots or when the batch does not hold them). `loaded_offsets`: the frame offsets of the
+        batch's tactile frames, `tactile_load_offsets` for a training batch; the images then keep the frames of
+        `tactile_frame_offsets` (training) or of the history (an observation), in that order.
+        """
         if not self.config.tactile_keys:
-            return None, None
+            return None, None, None
         frames = []
         for key in self.config.tactile_keys:
             images = batch[key]
             frames.append(images[:, None] if images.ndim == 4 else images)
         images = torch.stack(frames, dim=2)
+        pads = {key: batch.get(f"{key}_is_pad") for key in self.config.tactile_keys}
+        pred_images = None
+        if loaded_offsets is not None and self.config.num_tactile_pred_frames:
+            if images.shape[1] != len(loaded_offsets):
+                raise ValueError(f"Expected {len(loaded_offsets)} tactile frames, got {images.shape[1]}.")
+            keep_offsets = (
+                self.config.tactile_frame_offsets
+                if set(self.config.tactile_frame_offsets) <= set(loaded_offsets)
+                else sorted(self.config.tactile_history_offsets)
+            )
+            keep = [loaded_offsets.index(o) for o in keep_offsets]
+            pred_images = images[:, [loaded_offsets.index(o) for o in self.config.tactile_pred_offsets]]
+            images = images[:, keep]
+            pads = {k: (v[:, keep] if v is not None and v.ndim == 2 and v.shape[1] == len(loaded_offsets) else v) for k, v in pads.items()}
         num_condition = self.config.num_tactile_condition_frames
         valid = torch.ones(images.shape[0], images.shape[1] - num_condition, dtype=torch.bool, device=images.device)
-        for key in self.config.tactile_keys:
-            pad = batch.get(f"{key}_is_pad")
+        for pad in pads.values():
             if pad is not None and pad.ndim == 2 and pad.shape[1] == images.shape[1]:
                 valid &= ~pad[:, num_condition:]
-        return images, valid
+        return images, valid, pred_images
+
+    @torch.no_grad()
+    def tactile_pred_latents(self, batch: dict[str, Tensor], pred_images: Tensor | None) -> tuple[Tensor | None, dict]:
+        """
+        Training: the latents of the closed-loop predicted slots `[batch, slots, streams, latent]` and their stats.
+        With a probability `tactile_pred_self_p` (after the warm-up) the model's own prediction from the observation
+        `tactile_pred_from` frames earlier (`batch["cosmos3_prev"]`, processed like a deploy observation; its own
+        slots hold the observed latents), else (and for samples without that observation) the target latents of the
+        frames interpolated towards noise at a level drawn in [0, `tactile_pred_noise_max`].
+        """
+        config = self.config
+        if not config.num_tactile_pred_frames:
+            return None, {}
+        if pred_images is None:
+            raise ValueError("The training batch has no tactile frames of the predicted slots (tactile_load_offsets).")
+        network = self.model.network
+        target = network.encode_tactile(pred_images, target=True)  # [B,P,S,L]
+        sigma = torch.rand(target.shape[0], target.shape[1], 1, 1, device=target.device) * config.tactile_pred_noise_max
+        latents = (1 - sigma) * target + sigma * torch.randn_like(target)
+        self._train_calls = getattr(self, "_train_calls", 0) + 1
+        prev = batch.get("cosmos3_prev")
+        use_self = (
+            prev is not None
+            and config.tactile_pred_self_p > 0
+            and self._train_calls > config.tactile_pred_self_warmup
+            and float(torch.rand(())) < config.tactile_pred_self_p
+        )
+        if use_self:
+            offsets = config.prev_observation_delta_indices_for_key(config.tactile_keys[0])
+            prev_images, _, prev_pred_images = self.prepare_tactile_window(prev, loaded_offsets=offsets)
+            prev_pred = network.encode_tactile(prev_pred_images, target=True)
+            self.model.num_inference_steps_override = config.tactile_pred_self_steps
+            try:
+                self.model.generate(
+                    input_ids=prev["input_ids"],
+                    pixel_values_videos_gen=prev["pixel_values_videos_gen"],
+                    video_grid_thw_gen=prev["video_grid_thw_gen"],
+                    second_per_grid_ts_gen=prev["second_per_grid_ts_gen"],
+                    state=self.prepare_state(prev),
+                    attention_mask=prev.get("attention_mask"),
+                    mm_token_type_ids=prev.get("mm_token_type_ids"),
+                    pixel_values=prev.get("pixel_values"),
+                    pixel_values_videos=prev.get("pixel_values_videos"),
+                    image_grid_thw=prev.get("image_grid_thw"),
+                    video_grid_thw=prev.get("video_grid_thw"),
+                    negative_input_ids=prev.get("negative_input_ids"),
+                    negative_attention_mask=prev.get("negative_attention_mask"),
+                    negative_mm_token_type_ids=prev.get("negative_mm_token_type_ids"),
+                    tactile_images=prev_images,
+                    tactile_pred_latents=prev_pred,
+                )
+            finally:
+                self.model.num_inference_steps_override = None
+            predicted = self.model.last_predicted_tactile  # [B, 1 + future, S, L], the current frame first
+            future = list(config.tactile_future_frames)
+            index = [future.index(config.tactile_pred_from + o) + 1 for o in config.tactile_pred_offsets]
+            valid = batch.get("cosmos3_prev_valid")
+            valid = torch.ones(target.shape[0], dtype=torch.bool, device=target.device) if valid is None else valid
+            latents = torch.where(valid.to(target.device)[:, None, None, None], predicted[:, index].to(target), latents)
+        stats = {
+            "tactile_pred_self": float(use_self),
+            "tactile_pred_err": float(((latents - target) ** 2).mean()),
+        }
+        return latents, stats
 
     def update(self):
         """After every optimizer step: the EMA of the tactile target encoder."""
@@ -291,7 +380,9 @@ class Cosmos3Policy(PreTrainedPolicy):
 
     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict[str, float]]:
         """Run the batch through the model and compute the joint video, action and tactile loss for training."""
-        tactile_images, tactile_future_valid = self.prepare_tactile(batch)
+        loaded = self.config.tactile_load_offsets if self.config.num_tactile_pred_frames else None
+        tactile_images, tactile_future_valid, pred_images = self.prepare_tactile_window(batch, loaded_offsets=loaded)
+        tactile_pred_latents, pred_stats = self.tactile_pred_latents(batch, pred_images)
         loss, losses = self.model(
             input_ids=batch["input_ids"],
             pixel_values_videos_gen=batch["pixel_values_videos_gen"],
@@ -308,8 +399,9 @@ class Cosmos3Policy(PreTrainedPolicy):
             loss_mask=self.prepare_loss_mask(batch),
             tactile_images=tactile_images,
             tactile_future_valid=tactile_future_valid,
+            tactile_pred_latents=tactile_pred_latents,
         )
-        return loss, {name: value.item() for name, value in losses.items()}
+        return loss, {**{name: value.item() for name, value in losses.items()}, **pred_stats}
 
     @torch.no_grad()
     def predict_action_chunk(self, batch: dict[str, Tensor], **kwargs) -> Tensor:
@@ -317,7 +409,9 @@ class Cosmos3Policy(PreTrainedPolicy):
         Sample the action chunk `[batch, chunk_size, original_action_dim]` with the sampling settings of the
         config. With `save_predicted_video` the video latents of the clip go to `last_predicted_latents`.
         `tactile_static_future=True` (tactile ablation, UniVTAC) holds the future tactile frames at the current one,
-        `tactile_drop=True` leaves the tactile tokens out, see `generate`.
+        `tactile_drop=True` leaves the tactile tokens out, see `generate`. `tactile_pred_latents` `[batch, slots,
+        streams, latent]`: the closed-loop predicted slots (the previous plan's predictions, absolute target-encoder
+        latents as in `last_predicted_tactile`), needed when the config has `tactile_pred_offsets`.
         """
         self.eval()
         actions, video_latents = self.model.generate(
@@ -339,6 +433,7 @@ class Cosmos3Policy(PreTrainedPolicy):
             rtc_kwargs={k: kwargs[k] for k in ("prev_chunk_left_over", "inference_delay", "execution_horizon") if k in kwargs},
             tactile_static_future=bool(kwargs.get("tactile_static_future", False)),
             tactile_drop=bool(kwargs.get("tactile_drop", False)),
+            tactile_pred_latents=kwargs.get("tactile_pred_latents"),
         )
         if self.config.save_predicted_video:
             self.last_predicted_latents = video_latents.cpu()
@@ -493,6 +588,7 @@ class OmniMoTModel(nn.Module):
         loss_mask: Tensor | None = None,
         tactile_images: Tensor | None = None,
         tactile_future_valid: Tensor | None = None,
+        tactile_pred_latents: Tensor | None = None,
     ) -> tuple[Tensor, dict[str, Tensor]]:
         """
         Flow matching loss of a training batch.
@@ -526,7 +622,9 @@ class OmniMoTModel(nn.Module):
         batch_size, num_actions = packed_actions.shape[:2]
         plan = self.build_sequence_plan(video_grid_thw_gen, num_actions)
         clean = self.encode_clean(pixel_values_videos_gen, video_grid_thw_gen, packed_actions, plan)
-        clean.tactile = self.encode_tactile(tactile_images, plan, training=True, future_valid=tactile_future_valid)
+        clean.tactile = self.encode_tactile(
+            tactile_images, plan, training=True, future_valid=tactile_future_valid, pred_latents=tactile_pred_latents
+        )
         if noise is None:
             noise = FlowState(
                 torch.randn_like(clean.video_latents),
@@ -589,6 +687,7 @@ class OmniMoTModel(nn.Module):
         plan: SequencePlan,
         training: bool,
         future_valid: Tensor | None = None,
+        pred_latents: Tensor | None = None,
     ) -> Tensor | None:
         """
         The normalized tactile latents `[batch, frames, streams, tactile_latent_dim]` of the sequence plan: the
@@ -596,12 +695,15 @@ class OmniMoTModel(nn.Module):
         training and zero for sampling (only the condition frames are given). With `tactile_residual` the future
         frames are their change from the current frame (both from the target encoder) divided by its RMS, see `TactileDeltaStats`; the
         first training batches (`future_valid` `[batch, future frames]`: inside the episode) set the RMS.
+        With a closed-loop window, `pred_latents` `[batch, predicted slots, streams, latent]` (absolute target-encoder
+        latents) lead the sequence.
         """
         if plan.tactile_condition_mask is None:
             return None
         if tactile_images is None:
             raise ValueError(f"The batch has no tactile images for tactile_keys={self.config.tactile_keys}.")
-        num_frames = plan.tactile_condition_mask.shape[1]
+        num_pred = self.config.num_tactile_pred_frames
+        num_frames = plan.tactile_condition_mask.shape[1] - num_pred
         num_condition = self.config.num_tactile_condition_frames
         condition = self.network.encode_tactile(tactile_images[:, :num_condition], target=False)  # [B,H,S,L]
         if training:
@@ -617,6 +719,10 @@ class OmniMoTModel(nn.Module):
                 future = delta / stats.scale()[None, :, None]
         else:
             future = condition.new_zeros(condition.shape[0], num_frames - num_condition, *condition.shape[2:])
+        if num_pred:
+            if pred_latents is None or pred_latents.shape[1] != num_pred:
+                raise ValueError(f"The closed-loop window needs pred_latents with {num_pred} slots.")
+            condition = torch.cat([pred_latents.to(condition), condition], dim=1)
         return torch.cat([condition, future], dim=1)
 
     def absolute_tactile(self, tactile: Tensor | None, tactile_images: Tensor | None) -> Tensor | None:
@@ -628,7 +734,7 @@ class OmniMoTModel(nn.Module):
         if tactile is None:
             return None
         num_condition = self.config.num_tactile_condition_frames
-        tactile = tactile[:, num_condition - 1 :]
+        tactile = tactile[:, self.config.num_tactile_clean_frames - 1 :]
         if not self.config.tactile_residual or tactile.shape[1] < 2:
             return tactile
         current = self.network.encode_tactile(tactile_images[:, num_condition - 1 : num_condition], target=True)
@@ -650,7 +756,7 @@ class OmniMoTModel(nn.Module):
         noisy = ~plan.tactile_condition_mask  # [B,T]
         if future_valid is not None:
             noisy = noisy.clone()
-            noisy[:, self.config.num_tactile_condition_frames :] &= future_valid
+            noisy[:, self.config.num_tactile_clean_frames :] &= future_valid
         error = ((velocity - target) ** 2).mean(dim=-1)  # [B,T,S]
         weights = noisy[:, :, None].float().expand_as(error)
         per_sample = (error * weights).sum(dim=(1, 2)) / weights.sum(dim=(1, 2)).clamp(min=1)
@@ -681,6 +787,7 @@ class OmniMoTModel(nn.Module):
         rtc_kwargs: dict[str, Any] | None = None,
         tactile_static_future: bool = False,
         tactile_drop: bool = False,
+        tactile_pred_latents: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """
         Sample the actions and the video latents with the sampling settings of the config. The arguments shared
@@ -701,6 +808,8 @@ class OmniMoTModel(nn.Module):
             tactile_static_future: Tactile ablation (UniVTAC): the future tactile frames are not sampled but held at
                 the current frame (its target encoder latent, as the future targets in training), inpainted at the
                 noise level of every sampling step, so the touch stream says that the contact does not change.
+            tactile_pred_latents: The closed-loop predicted slots `[batch, slots, streams, latent]` (the previous
+                plan's predictions of the frames of `tactile_pred_offsets`), with `tactile_pred_offsets` only.
             tactile_drop: Tactile ablation (UniVTAC): no tactile tokens at all, the generation stream is
                 `[video | actions]` as for a model trained without touch.
 
@@ -757,7 +866,7 @@ class OmniMoTModel(nn.Module):
             )
 
         clean = self.encode_clean(pixel_values_videos_gen, video_grid_thw_gen, packed_actions, plan)
-        clean.tactile = self.encode_tactile(tactile_images, plan, training=False)
+        clean.tactile = self.encode_tactile(tactile_images, plan, training=False, pred_latents=tactile_pred_latents)
         if noise is None:
             video_noise = torch.randn(clean.video_latents.shape, generator=generator, device=device)
             action_noise = torch.randn(clean.actions.shape, generator=generator, device=device)
@@ -771,12 +880,12 @@ class OmniMoTModel(nn.Module):
         tactile_inpaint = None
         if tactile_static_future and clean.tactile is not None:
             num_condition = self.config.num_tactile_condition_frames
-            future = clean.tactile.shape[1] - num_condition
+            future = clean.tactile.shape[1] - self.config.num_tactile_clean_frames
             current = tactile_images[:, num_condition - 1 : num_condition]
             held = self.network.encode_tactile(current, target=True)  # [B,1,S,L]
             if self.config.tactile_residual:
                 held = torch.zeros_like(held)  # no change from the current frame
-            tactile_inpaint = (held.expand(-1, future, -1, -1), noise.tactile[:, num_condition:])
+            tactile_inpaint = (held.expand(-1, future, -1, -1), noise.tactile[:, clean.tactile.shape[1] - future :])
 
         def velocity_fn(x_t: FlowState, timestep: Tensor) -> FlowState:
             """The guided velocity at `timestep`, zero on the conditions and on the padded action channels."""
@@ -905,8 +1014,8 @@ class OmniMoTModel(nn.Module):
         action_condition_mask = torch.arange(num_actions, device=device) < num_condition_actions
         tactile_condition_mask = tactile_token_offsets = None
         if self.config.tactile_keys:
-            offsets = self.config.tactile_frame_offsets  # the condition frames first
-            num_condition_tactile = self.config.num_tactile_condition_frames
+            offsets = self.config.tactile_token_frame_offsets  # the clean frames first (predicted slots, history)
+            num_condition_tactile = self.config.num_tactile_clean_frames
             tactile_condition_mask = torch.arange(len(offsets), device=device) < num_condition_tactile
             tactile_condition_mask = tactile_condition_mask.expand(batch_size, -1)
             tactile_token_offsets = torch.tensor(offsets, device=device, dtype=torch.float32).repeat_interleave(
@@ -1204,7 +1313,8 @@ class OmniMoTModel(nn.Module):
         levels evenly spaced from `1 - 1 / num_train_timesteps` (rounded to float32 like the native sampler) down
         to 0, shifted to `shift * s / (1 + (shift - 1) * s)` with the `sampling_shift`.
         """
-        num_inference_steps, shift = self.config.num_inference_steps, self.config.sampling_shift
+        num_inference_steps = getattr(self, "num_inference_steps_override", None) or self.config.num_inference_steps
+        shift = self.config.sampling_shift
         num_train_timesteps = self.config.num_train_timesteps
         scheduler = UniPCMultistepScheduler(
             num_train_timesteps=num_train_timesteps,
@@ -1260,7 +1370,13 @@ class Cosmos3VFMNetwork(nn.Module):
     _action_modules = ["action2llm", "llm2action", "action_modality_embed"]
     # Tactile modality (UniVTAC extension): the head modules train at the action learning rate multiplier, the
     # encoders at the learning rate. Missing from a base checkpoint, they keep their initialization.
-    _tactile_head_modules = ["tactile2llm", "llm2tactile", "tactile_modality_embed", "tactile_stream_embed"]
+    _tactile_head_modules = [
+        "tactile2llm",
+        "llm2tactile",
+        "tactile_modality_embed",
+        "tactile_stream_embed",
+        "tactile_pred_embed",
+    ]
     _tactile_modules = _tactile_head_modules + ["tactile_encoder", "tactile_target_encoder", "tactile_delta_stats"]
     # Generation pathway modules of the backbone (the native "moe_gen" modules and `k_norm_und_for_gen` of
     # Cosmos3 Edge), the only backbone modules that train with `train_gen_stream_only`.
@@ -1308,6 +1424,10 @@ class Cosmos3VFMNetwork(nn.Module):
             self.llm2tactile = nn.Linear(hidden_size, latent_dim)
             self.tactile_modality_embed = ModalityEmbedding(hidden_size)
             self.tactile_stream_embed = nn.Parameter(torch.zeros(len(config.tactile_keys), hidden_size))
+            if config.num_tactile_pred_frames:
+                # One embedding per predicted slot (closed-loop window): marks the token as the previous plan's
+                # prediction of that frame (and so its age). Zero at start: the slots begin as plain conditions.
+                self.tactile_pred_embed = nn.Parameter(torch.zeros(config.num_tactile_pred_frames, hidden_size))
             if config.tactile_residual and config.tactile_future_frames:
                 self.tactile_delta_stats = TactileDeltaStats(len(config.tactile_future_frames), latent_dim)
 
@@ -1674,6 +1794,10 @@ class Cosmos3VFMNetwork(nn.Module):
         """
         embeds = self.tactile2llm(tactile.to(self.tactile2llm.weight.dtype))  # [B,T,S,D]
         embeds = self.tactile_modality_embed(embeds) + self.tactile_stream_embed.to(embeds.dtype)
+        pred_embed = getattr(self, "tactile_pred_embed", None)
+        if pred_embed is not None:  # the leading frames are the predicted slots of the closed-loop window
+            num_pred = pred_embed.shape[0]
+            embeds = torch.cat([embeds[:, :num_pred] + pred_embed.to(embeds.dtype)[None, :, None], embeds[:, num_pred:]], 1)
         timestep_embeds = self.embed_timesteps(tactile_timesteps).to(embeds.dtype)  # [B,T,D]
         timestep_embeds = timestep_embeds.masked_fill(tactile_condition_mask.unsqueeze(-1), 0.0)
         return (embeds + timestep_embeds.unsqueeze(2)).flatten(1, 2)

@@ -38,6 +38,9 @@ TASK_CONFIG=${TASK_CONFIG:-clean}
 EXPERT_DATA_NUM=${EXPERT_DATA_NUM:-100}
 NUM_WORKERS=${NUM_WORKERS:-8}
 REPO=${REPO:-$HOME/Projects/cosmos3-wam}
+# The venv installs the package editable from ~/Projects/cosmos3-wam; REPO=<a worktree of another branch> trains that
+# branch's code instead (its src comes first on the path).
+export PYTHONPATH=$REPO/src${PYTHONPATH:+:$PYTHONPATH}
 WS=${WS:-$(ws_find univtac)}
 ROOT=${COSMOS3_ROOT:-$WS/cosmos3}
 VENV=${VENV:-$ROOT/venv-wam}  # built by scripts/install_cluster.sbatch
@@ -67,6 +70,18 @@ TACTILE_STEPS=${TACTILE_STEPS:-6}
 # stride 5 x 2 steps gives the frames -10, -5, 0 (run name -h<stride>x<steps> after the tactile setting). Default: none.
 TACTILE_HISTORY_STRIDE=${TACTILE_HISTORY_STRIDE:-5}
 TACTILE_HISTORY_STEPS=${TACTILE_HISTORY_STEPS:-0}
+# Closed-loop tactile window (docs/closed_loop_tactile_plan.md): TACTILE_PRED_OFFSETS (comma separated dataset frame
+# offsets <= 0, e.g. -8,-6,-4,-2) get the latents the previous plan, TACTILE_PRED_FROM frames earlier, predicted for
+# them as clean tokens. TACTILE_PRED_SELF_P: fraction of the steps with the model's own prediction (after
+# TACTILE_PRED_SELF_WARMUP steps, TACTILE_PRED_SELF_STEPS sampling steps), else the target latents noised up to
+# TACTILE_PRED_NOISE_MAX. Run name -pred<from>_<offsets> and -self<p>. Default: no predicted slots.
+TACTILE_PRED_OFFSETS=${TACTILE_PRED_OFFSETS:-}
+TACTILE_PRED_OFFSETS=${TACTILE_PRED_OFFSETS//:/,}  # -8:-6:-4:-2 also works (sbatch --export splits on commas)
+TACTILE_PRED_FROM=${TACTILE_PRED_FROM:-10}
+TACTILE_PRED_SELF_P=${TACTILE_PRED_SELF_P:-0}
+TACTILE_PRED_SELF_STEPS=${TACTILE_PRED_SELF_STEPS:-4}
+TACTILE_PRED_SELF_WARMUP=${TACTILE_PRED_SELF_WARMUP:-2000}
+TACTILE_PRED_NOISE_MAX=${TACTILE_PRED_NOISE_MAX:-0.5}
 # VIDEO_ATTENDS_TACTILE=1: the video tokens also attend to the tactile tokens (the attention of the first trainings,
 # run name _vidtac). Default: they do not, so the touch does not alter the video stream directly.
 VIDEO_ATTENDS_TACTILE=${VIDEO_ATTENDS_TACTILE:-0}
@@ -156,6 +171,14 @@ write_config() {
                 for ((i = 1; i <= TACTILE_HISTORY_STEPS; i++)); do history="-$((i * TACTILE_HISTORY_STRIDE)), $history"; done
                 echo "  tactile_history_offsets: [$history]"
             fi
+            if [ -n "$TACTILE_PRED_OFFSETS" ]; then
+                echo "  tactile_pred_offsets: [$TACTILE_PRED_OFFSETS]"
+                echo "  tactile_pred_from: $TACTILE_PRED_FROM"
+                echo "  tactile_pred_self_p: $TACTILE_PRED_SELF_P"
+                echo "  tactile_pred_self_steps: $TACTILE_PRED_SELF_STEPS"
+                echo "  tactile_pred_self_warmup: $TACTILE_PRED_SELF_WARMUP"
+                echo "  tactile_pred_noise_max: $TACTILE_PRED_NOISE_MAX"
+            fi
             echo "  tactile_future_stride: $TACTILE_STRIDE"
             echo "  tactile_future_steps: $TACTILE_STEPS"
             echo "  tactile_encoder_path: $TACTILE_CKPT"
@@ -200,7 +223,7 @@ if [ "$SMOKE" = 1 ]; then
 fi
 
 # Run name (also the Slurm job name to use): <task>_tac-<none|frozen|trainable>. A setting that differs from
-# its default is appended (-h<tactile history stride>x<steps>, -s<tactile stride>x<steps>, -res, -tw<tactile loss weight>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
+# its default is appended (-h<tactile history stride>x<steps>, -s<tactile stride>x<steps>, -pred<from>_<offsets>, -self<p>, -res, -tw<tactile loss weight>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
 # latent frames>, _lora, _<action preset>, _nostate, _vidtac, _<steps>k, _d<decay end>k); the full config is in the train_config.json of every checkpoint.
 if [ -z "${RUN_TAG:-}" ]; then
     RUN_TAG=${TASK_NAME}_tac-$TACTILE
@@ -209,6 +232,10 @@ if [ -z "${RUN_TAG:-}" ]; then
     fi
     if [ "$TACTILE" != none ] && [ "$TACTILE_STRIDE-$TACTILE_STEPS" != 5-6 ]; then
         RUN_TAG+=-s${TACTILE_STRIDE}x${TACTILE_STEPS}
+    fi
+    if [ "$TACTILE" != none ] && [ -n "$TACTILE_PRED_OFFSETS" ]; then
+        RUN_TAG+=-pred${TACTILE_PRED_FROM}_$(tr -d ' -' <<< "$TACTILE_PRED_OFFSETS" | tr , .)
+        [ "$TACTILE_PRED_SELF_P" = 0 ] || RUN_TAG+=-self$TACTILE_PRED_SELF_P
     fi
     if [ "$TACTILE" != none ] && [ "$TACTILE_RESIDUAL" = 1 ]; then RUN_TAG+=-res; fi
     if [ "$TACTILE" != none ] && [ -n "$TACTILE_LOSS_WEIGHT" ]; then RUN_TAG+=-tw$TACTILE_LOSS_WEIGHT; fi

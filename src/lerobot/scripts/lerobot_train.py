@@ -577,6 +577,10 @@ def train(cfg: TrainPipelineConfig) -> None:
     accelerator.wait_for_everyone()
     if not is_main_process():
         dataset, eval_dataset = make_train_eval_datasets(cfg)
+    # Cosmos3 closed-loop tactile window (UniVTAC): the observation k frames earlier rides along with every sample.
+    from lerobot.policies.cosmos3.prev_observation import wrap_with_prev_observation
+
+    dataset = wrap_with_prev_observation(dataset, cfg.trainable_config)
 
     # --- policy (weight source decided by the resume rule) -------------------------------------
     # On resume, cfg was parsed FROM the checkpoint's train_config.json, so cfg.checkpoint_format
@@ -838,7 +842,13 @@ def train(cfg: TrainPipelineConfig) -> None:
         train_tracker.dataloading_s = preprocessing_start - step_start
         if image_augmentation is not None:
             batch = image_augmentation.observation(batch)
+        prev, prev_valid = batch.pop("cosmos3_prev", None), batch.pop("cosmos3_prev_valid", None)
         batch = _preprocess_dataset_batch(batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
+        if prev is not None:  # Cosmos3 closed-loop tactile window: processed like a deploy observation
+            if cfg.dataset.streaming:
+                prev = send_to_device(prev, device, non_blocking=device.type == "cuda")
+            batch["cosmos3_prev"] = _preprocess_dataset_batch(prev, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
+            batch["cosmos3_prev_valid"] = prev_valid
         train_tracker.preprocessing_s = time.perf_counter() - preprocessing_start
 
         train_tracker, _ = update_policy(
