@@ -283,12 +283,9 @@ class _Cosmos3LocalPolicy:
                 raise ValueError(f"tactile check at +{self._check_offset} is not before the replan at {self.replan_every}")
         self._history: list[tuple[Any, int]] = []  # (absolute chunk, step it was predicted at), for the ensemble
         self._step = 0
-        # Closed-loop tactile window: o - p of the history frames the last plan predicted, history frames switched off
-        # (`cosmos3_window_drop`, offsets), the attention of the actions to the history frames in the debug records.
+        # Closed-loop tactile window: o - p and the age of p of the history frames from the last plan, the attention of
+        # the actions to the history frames in the debug records.
         self._innovation = bool(getattr(config, "tactile_innovation", False)) and bool(config.tactile_keys)
-        self._window_drop = [int(o) for o in (_deploy_cfg(args).get("cosmos3_window_drop") or [])]
-        if self._window_drop and not set(self._window_drop) <= set(config.tactile_history_offsets) - {0}:
-            raise ValueError(f"cosmos3_window_drop {self._window_drop} must be past offsets of {config.tactile_history_offsets}")
         self._t = -1  # steps of the episode so far (one action per step), the current one included
         self._plan_pred = self._plan_step = None  # the last plan's tactile latents [1 + future, streams, latent], its step
         self._pred_age_warned = False
@@ -402,10 +399,7 @@ class _Cosmos3LocalPolicy:
         t0 = time.time()
         kwargs = {"tactile_static_future": self.tactile_mask == "static_all", "tactile_drop": self.tactile_mask == "drop"}
         if self._innovation:
-            kwargs["tactile_innovation"] = self._window_innovation()
-        if self._window_drop:
-            history = sorted(self.config.tactile_history_offsets)
-            kwargs["tactile_window_drop"] = torch.tensor([[o in self._window_drop for o in history]], device=self.device)
+            kwargs["tactile_innovation"], kwargs["tactile_pred_age"] = self._window_innovation()
         if self.debug and self.config.tactile_keys and len(self.config.tactile_history_offsets) > 1:
             kwargs["window_attention"] = True
         if rtc and self._prev_chunk is not None:
@@ -453,34 +447,38 @@ class _Cosmos3LocalPolicy:
 
     def _window_innovation(self):
         """
-        o - p `[1, frames, streams, latent]` of the history frames t + j of `tactile_innovation_offsets` for the plan at
-        this step: o the observed latent (target encoder), p the last plan's prediction of that frame; zero (predicted
-        exactly) when the last plan did not predict it (the first plan of the episode). Training takes the plan
-        `tactile_pred_from` steps back; another replanning interval shifts the age of p (printed once).
+        o - p `[1, history, streams, latent]` and the age of p `[1, history]` of every history frame t + j for the plan
+        at this step: o the observed latent (target encoder), p the last plan's prediction of that frame, the age
+        t + j minus the step of the last plan; o - p and the age are zero when the last plan did not predict the frame
+        (before it, or the first plan of the episode). The model was trained with the last plan `tactile_pred_from`
+        frames back; another distance is printed once.
         """
         import torch
 
         future = list(self.config.tactile_future_frames)
-        errors, from_plan = [], []
-        for j in self.config.tactile_innovation_offsets:
+        errors, ages = [], []
+        for j in sorted(self.config.tactile_history_offsets):
             images = torch.stack([self._tactile_history[key][j - 1] for key in self.config.tactile_keys])
             with torch.no_grad():
                 observed = self.model.model.network.encode_tactile(images[None, None], target=True)[0, 0].float()
             ahead = None if self._plan_pred is None else self._t + j - self._plan_step
             if ahead in future:
                 errors.append(observed - self._plan_pred[future.index(ahead) + 1].float())
+                ages.append(ahead)
             else:
                 errors.append(torch.zeros_like(observed))
-            from_plan.append(ahead in future)
-        if self._plan_pred is not None and self._t - self._plan_step != self.config.tactile_pred_from and not self._pred_age_warned:
-            print(f"[cosmos3] o - p from the plan {self._t - self._plan_step} steps back, trained with "
-                  f"{self.config.tactile_pred_from}", flush=True)
+                ages.append(0)
+        back = None if self._plan_pred is None else self._t - self._plan_step
+        if back is not None and back not in self.config.tactile_pred_from and not self._pred_age_warned:
+            print(f"[cosmos3] o - p from the plan {back} steps back, trained with {self.config.tactile_pred_from}",
+                  flush=True)
             self._pred_age_warned = True
         innovation = torch.stack(errors)[None]
-        if self.debug:  # per frame: MSE of o - p, and whether p came from the last plan
+        if self.debug:  # per frame: MSE of o - p, and the age of p (0: not from the last plan)
             self._debug["window_innovation"] = (innovation[0] ** 2).mean(dim=(1, 2)).to(torch.float16).cpu().numpy()
-            self._debug["window_from_plan"] = np.array(from_plan, dtype=np.int8)
-        return innovation
+            self._debug["window_from_plan"] = np.array([a > 0 for a in ages], dtype=np.int8)
+            self._debug["window_pred_age"] = np.array(ages, dtype=np.int16)
+        return innovation, torch.tensor([ages], dtype=torch.long)
 
     def _observed_tactile_latent(self, observation: dict):
         """The tactile latent `[streams, latent]` of the observed images (target encoder, as the training targets)."""

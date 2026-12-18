@@ -860,12 +860,14 @@ def train(cfg: TrainPipelineConfig) -> None:
         if image_augmentation is not None:
             batch = image_augmentation.observation(batch)
         prev, prev_valid = batch.pop("cosmos3_prev", None), batch.pop("cosmos3_prev_valid", None)
+        prev_k = batch.pop("cosmos3_prev_k", None)
         batch = _preprocess_dataset_batch(batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
         if prev is not None:  # Cosmos3 closed-loop tactile window: processed like a deploy observation
             if cfg.dataset.streaming:
                 prev = send_to_device(prev, device, non_blocking=device.type == "cuda")
             batch["cosmos3_prev"] = _preprocess_dataset_batch(prev, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
             batch["cosmos3_prev_valid"] = prev_valid
+            batch["cosmos3_prev_k"] = prev_k
             batch["cosmos3_train_step"] = step  # the self-prediction ramp (scheduled sampling) survives a resume
         train_tracker.preprocessing_s = time.perf_counter() - preprocessing_start
 

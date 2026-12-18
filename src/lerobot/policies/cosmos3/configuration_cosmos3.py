@@ -357,23 +357,19 @@ class Cosmos3Config(PreTrainedConfig):
     tactile_future_steps: int = 6
     tactile_future_offsets: list[int] | None = None
     # Closed-loop tactile window (UniVTAC extension, docs/closed_loop_tactile_plan.md). With `tactile_innovation`, every
-    # history frame t + j that the plan made `tactile_pred_from` frames earlier predicted (`tactile_pred_from + j` a
-    # future offset) also gets its prediction error o - p (observed minus predicted target-encoder latent) through a
-    # zero-initialized projection, plus a zero-initialized embedding of the prediction's age: the token encodes the
-    # observation and how far the last plan was off. Training takes p from the model's own prediction from the
-    # observation `tactile_pred_from` frames earlier (no gradient, `tactile_pred_self_steps` sampling steps) with a
+    # history frame t + j also gets o - p (observed minus predicted target-encoder latent) through a zero-initialized
+    # projection, plus a zero-initialized embedding of the age of p: how many frames before t + j the last plan was
+    # made (`tactile_pred_from` + j), row 0 when the last plan did not predict the frame (o - p is then zero). The age
+    # is needed because the last plan need not be a fixed number of frames back. Training draws the distance to the
+    # last plan per sample from `tactile_pred_from` (one value: fixed). p is the ground truth (o - p = 0) or, with a
     # probability rising linearly from 0 to `tactile_pred_self_p` between the steps of `tactile_pred_self_ramp`
-    # (scheduled sampling), otherwise from the target latent interpolated towards noise at a level in [0,
-    # `tactile_pred_noise_max`]. `tactile_window_drop_p` (a switch, 0 = off) replaces a random non-empty set of the past
-    # history frames of that fraction of the samples by a learned "missing" embedding, so that frames can be switched
-    # off at inference.
+    # (scheduled sampling), the model's own prediction from the observation then (no gradient,
+    # `tactile_pred_self_steps` sampling steps; that plan's own window errors are taken as zero).
     tactile_innovation: bool = False
-    tactile_pred_from: int = 10
+    tactile_pred_from: list[int] = field(default_factory=lambda: [10])
     tactile_pred_self_p: float = 0.0
     tactile_pred_self_steps: int = 4
-    tactile_pred_self_ramp: tuple[int, int] = (1000, 5000)
-    tactile_pred_noise_max: float = 0.5
-    tactile_window_drop_p: float = 0.0
+    tactile_pred_self_ramp: tuple[int, int] = (2000, 8000)
     tactile_encoder_path: str | None = None  # UniVTAC checkpoint (best.pth)
     tactile_backbone: str = "resnet18"
     tactile_latent_dim: int = 512
@@ -616,17 +612,18 @@ class Cosmos3Config(PreTrainedConfig):
             offsets = self.tactile_future_frames
             if any(offset < 1 for offset in offsets) or len(set(offsets)) != len(offsets):
                 raise ValueError(f"tactile future offsets must be distinct and > 0, got {offsets}.")
-            if self.tactile_innovation and not self.tactile_innovation_offsets:
-                raise ValueError(
-                    f"tactile_innovation: no history offset j of {history} has tactile_pred_from + j "
-                    f"(tactile_pred_from={self.tactile_pred_from}) among the predicted offsets {offsets}."
-                )
-            if not 0.0 <= self.tactile_pred_self_p <= 1.0 or not 0.0 <= self.tactile_pred_noise_max <= 1.0:
-                raise ValueError("tactile_pred_self_p and tactile_pred_noise_max must be in [0, 1].")
-            if not 0.0 <= self.tactile_window_drop_p <= 1.0:
-                raise ValueError("tactile_window_drop_p must be in [0, 1].")
-            if self.tactile_window_drop_p > 0 and len(history) < 2:
-                raise ValueError("tactile_window_drop_p needs past history frames (tactile_history_offsets).")
+            if self.tactile_innovation:
+                if isinstance(self.tactile_pred_from, int):
+                    self.tactile_pred_from = [self.tactile_pred_from]
+                if not self.tactile_pred_from or min(self.tactile_pred_from) < 1:
+                    raise ValueError(f"tactile_pred_from must be distances >= 1, got {self.tactile_pred_from}.")
+                if not any(k + j in offsets for k in self.tactile_pred_from for j in history):
+                    raise ValueError(
+                        f"tactile_innovation: no history frame of {history} is predicted from tactile_pred_from="
+                        f"{self.tactile_pred_from} frames back (predicted offsets {offsets})."
+                    )
+            if not 0.0 <= self.tactile_pred_self_p <= 1.0:
+                raise ValueError("tactile_pred_self_p must be in [0, 1].")
         if not 0.0 <= self.cfg_dropout_rate <= 1.0:
             raise ValueError(f"cfg_dropout_rate={self.cfg_dropout_rate} is outside [0, 1].")
 
@@ -724,16 +721,18 @@ class Cosmos3Config(PreTrainedConfig):
         return len(self.tactile_history_offsets)
 
     @property
-    def tactile_innovation_offsets(self) -> list[int]:
-        """History offsets j (oldest first) whose frame the plan `tactile_pred_from` frames earlier predicted; empty
-        without `tactile_innovation`."""
-        if not self.tactile_keys or not self.tactile_innovation:
-            return []
+    def tactile_max_pred_age(self) -> int:
+        """Rows of the age embedding minus one: the ages are 1 .. the furthest predicted offset (0 = no prediction)."""
+        return max(self.tactile_future_frames) if self.tactile_keys else 0
+
+    def tactile_pred_ages(self, pred_from: int) -> list[int]:
+        """Age of p for every history frame (oldest first) when the last plan was made `pred_from` frames back:
+        `pred_from + j` when that plan predicted frame t + j, else 0."""
         future = set(self.tactile_future_frames)
-        return [j for j in sorted(self.tactile_history_offsets) if self.tactile_pred_from + j in future]
+        return [pred_from + j if pred_from + j in future else 0 for j in sorted(self.tactile_history_offsets)]
 
     def prev_observation_delta_indices_for_key(self, key: str) -> list[int] | None:
-        """Frame offsets of the observation `tactile_pred_from` frames earlier, as the deploy sees one (relative to
+        """Frame offsets of the observation of the last plan (`tactile_pred_from` frames earlier), as the deploy sees one (relative to
         that frame): the current camera frame and the tactile history."""
         if key in self.tactile_keys:
             return sorted(self.tactile_history_offsets)

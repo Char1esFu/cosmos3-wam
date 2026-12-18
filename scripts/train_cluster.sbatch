@@ -70,19 +70,18 @@ TACTILE_STEPS=${TACTILE_STEPS:-6}
 # stride 5 x 2 steps gives the frames -10, -5, 0 (run name -h<stride>x<steps> after the tactile setting). Default: none.
 TACTILE_HISTORY_STRIDE=${TACTILE_HISTORY_STRIDE:-5}
 TACTILE_HISTORY_STEPS=${TACTILE_HISTORY_STEPS:-0}
-# Closed-loop tactile window (docs/closed_loop_tactile_plan.md), with a dense history (e.g. TACTILE_HISTORY_STRIDE=2
-# TACTILE_HISTORY_STEPS=5: -10, -8, ..., 0). TACTILE_INNOVATION=1: the history frames the plan TACTILE_PRED_FROM frames
-# earlier predicted also get o - p. TACTILE_PRED_SELF_P: the share of steps with the model's own p, reached linearly
-# over TACTILE_PRED_SELF_RAMP (<start>:<end> steps), TACTILE_PRED_SELF_STEPS sampling steps; otherwise o noised up to
-# TACTILE_PRED_NOISE_MAX. TACTILE_WINDOW_DROP_P > 0 (switch): that share of the samples has past history frames
-# switched off. Run name -inn<from>[-self<p>][-wdrop<p>]. Default: off.
+# Closed-loop tactile window (docs/closed_loop_tactile_plan.md), with a dense history (e.g. TACTILE_HISTORY_STRIDE=1
+# TACTILE_HISTORY_STEPS=10: -10, -9, ..., 0). TACTILE_INNOVATION=1: every history frame also gets o - p and the age of
+# p, the last plan TACTILE_PRED_FROM frames back (a list like 6:10:16, ':' since sbatch --export splits at
+# ',': drawn per sample). TACTILE_PRED_SELF_P: the share of
+# steps with the model's own p, reached linearly over TACTILE_PRED_SELF_RAMP (<start>:<end> steps),
+# TACTILE_PRED_SELF_STEPS sampling steps; otherwise the ground truth (o - p = 0). Run name -inn<from>[-self<p>].
+# Default: off.
 TACTILE_INNOVATION=${TACTILE_INNOVATION:-0}
 TACTILE_PRED_FROM=${TACTILE_PRED_FROM:-10}
 TACTILE_PRED_SELF_P=${TACTILE_PRED_SELF_P:-0}
 TACTILE_PRED_SELF_STEPS=${TACTILE_PRED_SELF_STEPS:-4}
-TACTILE_PRED_SELF_RAMP=${TACTILE_PRED_SELF_RAMP:-1000:5000}
-TACTILE_PRED_NOISE_MAX=${TACTILE_PRED_NOISE_MAX:-0.5}
-TACTILE_WINDOW_DROP_P=${TACTILE_WINDOW_DROP_P:-0}
+TACTILE_PRED_SELF_RAMP=${TACTILE_PRED_SELF_RAMP:-2000:8000}
 # VIDEO_ATTENDS_TACTILE=1: the video tokens also attend to the tactile tokens (the attention of the first trainings,
 # run name _vidtac). Default: they do not, so the touch does not alter the video stream directly.
 VIDEO_ATTENDS_TACTILE=${VIDEO_ATTENDS_TACTILE:-0}
@@ -177,13 +176,11 @@ write_config() {
             fi
             if [ "$TACTILE_INNOVATION" = 1 ]; then
                 echo "  tactile_innovation: true"
-                echo "  tactile_pred_from: $TACTILE_PRED_FROM"
+                echo "  tactile_pred_from: [${TACTILE_PRED_FROM//:/, }]"
                 echo "  tactile_pred_self_p: $TACTILE_PRED_SELF_P"
                 echo "  tactile_pred_self_steps: $TACTILE_PRED_SELF_STEPS"
                 echo "  tactile_pred_self_ramp: [${TACTILE_PRED_SELF_RAMP/:/, }]"
-                echo "  tactile_pred_noise_max: $TACTILE_PRED_NOISE_MAX"
             fi
-            [ "$TACTILE_WINDOW_DROP_P" = 0 ] || echo "  tactile_window_drop_p: $TACTILE_WINDOW_DROP_P"
             echo "  tactile_future_stride: $TACTILE_STRIDE"
             echo "  tactile_future_steps: $TACTILE_STEPS"
             echo "  tactile_encoder_path: $TACTILE_CKPT"
@@ -228,7 +225,7 @@ if [ "$SMOKE" = 1 ]; then
 fi
 
 # Run name (also the Slurm job name to use): <task>_tac-<none|frozen|trainable>. A setting that differs from
-# its default is appended (-h<tactile history stride>x<steps>, -s<tactile stride>x<steps>, -inn<from>, -self<p>, -wdrop<p>, -res, -tw<tactile loss weight>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
+# its default is appended (-h<tactile history stride>x<steps>, -s<tactile stride>x<steps>, -inn<from>, -self<p>, -res, -tw<tactile loss weight>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
 # latent frames>, _lora, _<action preset>, _nostate, _vidtac, _<steps>k, _d<decay end>k); the full config is in the train_config.json of every checkpoint.
 if [ -z "${RUN_TAG:-}" ]; then
     RUN_TAG=${TASK_NAME}_tac-$TACTILE
@@ -239,10 +236,9 @@ if [ -z "${RUN_TAG:-}" ]; then
         RUN_TAG+=-s${TACTILE_STRIDE}x${TACTILE_STEPS}
     fi
     if [ "$TACTILE" != none ] && [ "$TACTILE_INNOVATION" = 1 ]; then
-        RUN_TAG+=-inn$TACTILE_PRED_FROM
+        RUN_TAG+=-inn${TACTILE_PRED_FROM//:/-}
         [ "$TACTILE_PRED_SELF_P" = 0 ] || RUN_TAG+=-self$TACTILE_PRED_SELF_P
     fi
-    if [ "$TACTILE" != none ] && [ "$TACTILE_WINDOW_DROP_P" != 0 ]; then RUN_TAG+=-wdrop$TACTILE_WINDOW_DROP_P; fi
     if [ "$TACTILE" != none ] && [ "$TACTILE_RESIDUAL" = 1 ]; then RUN_TAG+=-res; fi
     if [ "$TACTILE" != none ] && [ -n "$TACTILE_LOSS_WEIGHT" ]; then RUN_TAG+=-tw$TACTILE_LOSS_WEIGHT; fi
     if [ "$TASK_CONFIG-$EXPERT_DATA_NUM" != clean-100 ]; then RUN_TAG+=_$TASK_CONFIG-$EXPERT_DATA_NUM; fi

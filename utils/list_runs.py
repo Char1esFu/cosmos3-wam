@@ -38,10 +38,10 @@ def settings(tc: dict) -> str:
         if p.get("tactile_innovation"):
             out.append(
                 f"o-p window: k {p.get('tactile_pred_from')}, self p {p.get('tactile_pred_self_p')} over steps "
-                f"{p.get('tactile_pred_self_ramp')}, {p.get('tactile_pred_self_steps')} sampling steps, noise "
-                f"{p.get('tactile_pred_noise_max')}"
+                f"{p.get('tactile_pred_self_ramp')}, {p.get('tactile_pred_self_steps')} sampling steps, otherwise "
+                + (f"noise {p['tactile_pred_noise_max']}" if "tactile_pred_noise_max" in p else "ground truth")
             )
-        if p.get("tactile_window_drop_p"):
+        if p.get("tactile_window_drop_p"):  # removed option (first close-loop version)
             out.append(f"window drop {p.get('tactile_window_drop_p')}")
     out.append(f"batch {tc.get('batch_size')}")
     return "; ".join(out)
