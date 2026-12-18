@@ -107,6 +107,9 @@ STEPS=${STEPS:-30000}
 # training length (decay end 16000 iterations for 2000-5000 iterations), so the learning rate stays high.
 DECAY_STEPS=${DECAY_STEPS:-$STEPS}
 SAVE_FREQ=${SAVE_FREQ:-5000}  # checkpoint (raw and EMA weights, optimizer state) every SAVE_FREQ steps
+# KEEP_CKPTS=n keeps only the newest n step checkpoints: the older ones are deleted once a new one is written and
+# `last` points at it (about 50 GB each). Unset or 0 keeps all.
+export COSMOS3_KEEP_CKPTS=${KEEP_CKPTS:-0}
 SMOKE=${SMOKE:-0}
 SMOKE_STEPS=${SMOKE_STEPS:-30}
 SMOKE_RUNS=${SMOKE_RUNS:-"16:50:full:5:2:none 16:50:full:5:2:frozen 16:50:full:5:2:trainable"}

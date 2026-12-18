@@ -52,8 +52,9 @@ src/lerobot/
 ├── datasets/
 │   └── factory.py                     +3 / -1     per image key frame offsets (image_delta_indices_for_key)
 ├── scripts/
-│   └── lerobot_train.py               +10 / -79   in-training environment evaluation removed; the earlier
-│                                                  observation of the closed-loop tactile window preprocessed
+│   └── lerobot_train.py               +29 / -79   in-training environment evaluation removed; the earlier
+│                                                  observation of the closed-loop tactile window preprocessed;
+│                                                  older checkpoints dropped with COSMOS3_KEEP_CKPTS
 ├── configs/
 │   ├── train.py                       +1 / -12    env config removed
 │   └── __init__.py                    +1 / -1     docstring

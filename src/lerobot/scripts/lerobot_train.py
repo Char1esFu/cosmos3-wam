@@ -30,10 +30,13 @@ torchrun --nproc-per-node=8 $(which lerobot-train) \
 
 import dataclasses
 import logging
+import os
+import shutil
 import sys
 import time
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from pathlib import Path
 from pprint import pformat
 from typing import TYPE_CHECKING, Any
 
@@ -148,6 +151,20 @@ def _make_image_augmentation(
         compile_model=image_transforms.gpu_compile,
         seed=None if cfg.seed is None else cfg.seed + process_index,
     )
+
+
+def _drop_old_checkpoints(checkpoint_dir: Path) -> None:
+    """With COSMOS3_KEEP_CKPTS=n (UniVTAC cluster runs; unset or 0 keeps all), delete the step checkpoints older than
+    the newest n once the new one is written and `last` points at it, so a complete checkpoint always exists."""
+    keep = int(os.environ.get("COSMOS3_KEEP_CKPTS", "0") or 0)
+    if keep <= 0:
+        return
+    steps = sorted((p for p in checkpoint_dir.parent.iterdir() if p.is_dir() and not p.is_symlink() and p.name.isdigit()),
+                   key=lambda p: int(p.name))
+    for old in steps[:-keep]:
+        if old != checkpoint_dir:
+            shutil.rmtree(old, ignore_errors=True)
+            logging.info(f"Deleted the older checkpoint {old.name} (COSMOS3_KEEP_CKPTS={keep})")
 
 
 def _preprocess_dataset_batch(
@@ -939,6 +956,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             )
             if is_main_process():
                 update_last_checkpoint(checkpoint_dir)
+                _drop_old_checkpoints(checkpoint_dir)
                 if cfg.save_checkpoint_to_hub:
                     if cfg.policy is None or not cfg.policy.repo_id:
                         # Already rejected by cfg.validate().
