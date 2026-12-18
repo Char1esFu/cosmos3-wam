@@ -849,6 +849,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                 prev = send_to_device(prev, device, non_blocking=device.type == "cuda")
             batch["cosmos3_prev"] = _preprocess_dataset_batch(prev, dataset.meta.camera_keys, cfg.rename_map, preprocessor)
             batch["cosmos3_prev_valid"] = prev_valid
+            batch["cosmos3_train_step"] = step  # the self-prediction ramp (scheduled sampling) survives a resume
         train_tracker.preprocessing_s = time.perf_counter() - preprocessing_start
 
         train_tracker, _ = update_policy(

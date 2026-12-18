@@ -1,7 +1,7 @@
 """Closed-loop tactile window (UniVTAC extension): every training sample also carries the observation of its episode
-`tactile_pred_from` frames earlier, loaded like a deploy observation (the current camera frame, the tactile history
-and the frames of the predicted slots, the current state; no action), so the policy can sample the plan the model
-would have made there (`Cosmos3Policy.tactile_pred_latents`). See docs/closed_loop_tactile_plan.md.
+`tactile_pred_from` frames earlier, loaded like a deploy observation (the current camera frame, the tactile history,
+the current state; no action), so the policy can sample the plan the model would have made there
+(`Cosmos3Policy.tactile_window_inputs`). See docs/closed_loop_tactile_plan.md.
 """
 
 import copy
@@ -47,8 +47,8 @@ class PrevObservationDataset(torch.utils.data.Dataset):
 
 def wrap_with_prev_observation(dataset: Any, config: Any) -> Any:
     """The dataset wrapped with the observation `tactile_pred_from` frames earlier when the policy config samples its
-    own predictions for the closed-loop window (`tactile_pred_offsets` and `tactile_pred_self_p` > 0), else as is."""
-    if not getattr(config, "tactile_pred_offsets", None) or getattr(config, "tactile_pred_self_p", 0.0) <= 0:
+    own predictions for the closed-loop window (`tactile_innovation` and `tactile_pred_self_p` > 0), else as is."""
+    if not getattr(config, "tactile_innovation", False) or getattr(config, "tactile_pred_self_p", 0.0) <= 0:
         return dataset
     fps = dataset.meta.fps
     delta_timestamps = {}
