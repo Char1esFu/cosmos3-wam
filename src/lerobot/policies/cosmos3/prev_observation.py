@@ -26,9 +26,14 @@ class PrevObservationDataset(torch.utils.data.Dataset):
         return len(self.dataset)
 
     def __getattr__(self, name: str) -> Any:
-        if name in ("dataset", "prev_dataset", "k"):
+        # Not the dunder methods: the DataLoader calls `__getitems__` when the dataset has one, which would fetch
+        # from the wrapped dataset and skip the earlier observation.
+        if name in ("dataset", "prev_dataset", "k") or name.startswith("__"):
             raise AttributeError(name)
         return getattr(self.dataset, name)
+
+    def __getitems__(self, indices: list[int]) -> list[dict]:
+        return [self[idx] for idx in indices]
 
     def __getitem__(self, idx: int) -> dict:
         item = self.dataset[idx]

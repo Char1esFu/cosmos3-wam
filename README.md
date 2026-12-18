@@ -42,7 +42,7 @@ src/lerobot/
 │   │   ├── processor_cosmos3.py       +168 / -8   joint state step, per-layout action statistics, prompt of the clip
 │   │   ├── tactile_cosmos3.py         new (74)    UniVTAC tactile encoder wrapper
 │   │   ├── action_presets.py          new (32)    absolute | ftp1 action representation
-│   │   └── prev_observation.py        new (63)    closed-loop tactile window: the observation k frames earlier
+│   │   └── prev_observation.py        new (62)    closed-loop tactile window: the observation k frames earlier
 │   ├── __init__.py                    +7 / -73    imports of the removed policies dropped, RTC helpers exported
 │   └── factory.py                     +3 / -16    policy features from the dataset only (no sim env)
 ├── processor/
