@@ -344,10 +344,11 @@ class Cosmos3Config(PreTrainedConfig):
     video_stride: int = 1
     video_latent_frames: int | None = None
     # Tactile modality of the generation pathway (UniVTAC extension). Every stream of `tactile_keys` (images
-    # that are not cameras of the canvas) is encoded by the UniVTAC ResNet into one token per frame. The current
-    # frame is a clean condition; `tactile_future_steps` future frames, `tactile_future_stride` dataset frames
+    # that are not cameras of the canvas) is encoded by the UniVTAC ResNet into one token per frame. The frames of
+    # `tactile_history_offsets` (dataset frame offsets <= 0, the current frame 0 included) are clean conditions;
+    # `tactile_future_steps` future frames, `tactile_future_stride` dataset frames
     # apart (horizon stride * steps), are denoised together with the video and the actions. Tokens per sample:
-    # streams * (1 + steps). The tokens sit on the M-RoPE time axis at their frame times, so the tactile stride
+    # streams * (history + steps). The tokens sit on the M-RoPE time axis at their frame times, so the tactile stride
     # and horizon are independent of the video ones. 0 steps keeps the tactile modality as a condition only.
     # `tactile_future_offsets` replaces stride and steps by explicit dataset frame offsets (e.g. denser near t).
     tactile_keys: list[str] = field(default_factory=list)
@@ -589,10 +590,9 @@ class Cosmos3Config(PreTrainedConfig):
         elif self.video_latent_frames < 1:
             raise ValueError(f"video_latent_frames={self.video_latent_frames} must be >= 1.")
         if self.tactile_keys:
-            if list(self.tactile_history_offsets) != [0]:
-                raise NotImplementedError(
-                    "tactile_history_offsets other than [0] need a frame buffer at inference (not implemented)."
-                )
+            history = list(self.tactile_history_offsets)
+            if 0 not in history or max(history) > 0 or len(set(history)) != len(history):
+                raise ValueError(f"tactile_history_offsets must be distinct, <= 0 and contain 0, got {history}.")
             if self.tactile_future_stride < 1 or self.tactile_future_steps < 0:
                 raise ValueError("tactile_future_stride must be >= 1 and tactile_future_steps >= 0.")
             offsets = self.tactile_future_frames
@@ -685,8 +685,14 @@ class Cosmos3Config(PreTrainedConfig):
 
     @property
     def tactile_frame_offsets(self) -> list[int]:
-        """Dataset frame offsets of the tactile streams, the current frame first, then the future frames."""
+        """Dataset frame offsets of the tactile streams: the history, oldest first and ending with the current frame 0,
+        then the future frames."""
         return sorted(set(self.tactile_history_offsets) | set(self.tactile_future_frames))
+
+    @property
+    def num_tactile_condition_frames(self) -> int:
+        """The leading clean tactile frames of `tactile_frame_offsets`; the last of them is the current frame."""
+        return len(self.tactile_history_offsets)
 
     def image_delta_indices_for_key(self, key: str) -> list[int] | None:
         """

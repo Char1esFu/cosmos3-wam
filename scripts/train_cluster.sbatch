@@ -10,8 +10,8 @@
 #     VIDEO_STRIDE dataset frames apart ("-" = the clip ends with the action chunk).
 #   Actions: CHUNK_SIZE actions, one per dataset frame (30 fps).
 #   Tactile (TACTILE=none|frozen|trainable): one UniVTAC ResNet18 token per stream and frame, the current
-#     frame clean, TACTILE_STEPS future frames TACTILE_STRIDE dataset frames apart denoised (2 streams x
-#     (1 + steps) tokens). trainable (default): the encoder trains, the targets come from its EMA.
+#     frame and TACTILE_HISTORY_STEPS past frames TACTILE_HISTORY_STRIDE apart clean, TACTILE_STEPS future frames TACTILE_STRIDE dataset frames apart denoised (2 streams x
+#     (1 + history steps + steps) tokens). trainable (default): the encoder trains, the targets come from its EMA.
 #
 # SMOKE=1 trains SMOKE_STEPS steps for every SMOKE_RUNS entry
 # "<batch>:<chunk>:<full|lora>:<video stride>:<video latent frames>:<tactile>" and logs gpu_mem_gb, updt_s.
@@ -63,6 +63,10 @@ case $TASK_NAME in
 esac
 TACTILE_STRIDE=${TACTILE_STRIDE:-5}
 TACTILE_STEPS=${TACTILE_STEPS:-6}
+# Past tactile frames given as clean conditions next to the current one, every TACTILE_HISTORY_STRIDE dataset frames:
+# stride 5 x 2 steps gives the frames -10, -5, 0 (run name -h<stride>x<steps> after the tactile setting). Default: none.
+TACTILE_HISTORY_STRIDE=${TACTILE_HISTORY_STRIDE:-5}
+TACTILE_HISTORY_STEPS=${TACTILE_HISTORY_STEPS:-0}
 # VIDEO_ATTENDS_TACTILE=1: the video tokens also attend to the tactile tokens (the attention of the first trainings,
 # run name _vidtac). Default: they do not, so the touch does not alter the video stream directly.
 VIDEO_ATTENDS_TACTILE=${VIDEO_ATTENDS_TACTILE:-0}
@@ -147,6 +151,11 @@ write_config() {
         [ "$VIEWS" = head ] || echo "    observation.images.wrist: {type: VISUAL, shape: [3, 256, 256]}"
         if [ "$tactile" != none ]; then
             echo "  tactile_keys: [observation.images.tactile_ll_marker, observation.images.tactile_lr_marker]"
+            if [ "$TACTILE_HISTORY_STEPS" -gt 0 ]; then
+                local history=0 i
+                for ((i = 1; i <= TACTILE_HISTORY_STEPS; i++)); do history="-$((i * TACTILE_HISTORY_STRIDE)), $history"; done
+                echo "  tactile_history_offsets: [$history]"
+            fi
             echo "  tactile_future_stride: $TACTILE_STRIDE"
             echo "  tactile_future_steps: $TACTILE_STEPS"
             echo "  tactile_encoder_path: $TACTILE_CKPT"
@@ -191,10 +200,13 @@ if [ "$SMOKE" = 1 ]; then
 fi
 
 # Run name (also the Slurm job name to use): <task>_tac-<none|frozen|trainable>. A setting that differs from
-# its default is appended (-s<tactile stride>x<steps>, -res, -tw<tactile loss weight>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
+# its default is appended (-h<tactile history stride>x<steps>, -s<tactile stride>x<steps>, -res, -tw<tactile loss weight>, _<task config>-<demos>, _c<chunk>, _s<video stride>_k<video
 # latent frames>, _lora, _<action preset>, _nostate, _vidtac, _<steps>k, _d<decay end>k); the full config is in the train_config.json of every checkpoint.
 if [ -z "${RUN_TAG:-}" ]; then
     RUN_TAG=${TASK_NAME}_tac-$TACTILE
+    if [ "$TACTILE" != none ] && [ "$TACTILE_HISTORY_STEPS" -gt 0 ]; then
+        RUN_TAG+=-h${TACTILE_HISTORY_STRIDE}x${TACTILE_HISTORY_STEPS}
+    fi
     if [ "$TACTILE" != none ] && [ "$TACTILE_STRIDE-$TACTILE_STEPS" != 5-6 ]; then
         RUN_TAG+=-s${TACTILE_STRIDE}x${TACTILE_STEPS}
     fi

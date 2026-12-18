@@ -15,7 +15,8 @@ Here the generation pathway denoises, jointly:
 - video: Wan2.2-VAE latents of the head | wrist canvas (or the head camera alone), the current frame clean,
   `video_latent_frames` future latent frames `video_stride` dataset frames apart;
 - actions: the action chunk (`chunk_size` actions, one per dataset frame);
-- touch: one UniVTAC ResNet18 latent per tactile stream and frame, the current frame clean and
+- touch: one UniVTAC ResNet18 latent per tactile stream and frame, the current frame (and past frames of
+  `tactile_history_offsets`) clean and
   `tactile_future_steps` future frames `tactile_future_stride` dataset frames apart. The encoder is frozen,
   or trained with the future-frame targets taken from its EMA copy (`tactile_encoder_trainable`).
 
@@ -91,7 +92,7 @@ sbatch --export=NONE,TACTILE=none scripts/train_cluster.sbatch put_bottle_in_she
 
 The cameras follow the UniVTAC benchmark: head and wrist for insert_tube and lift_can, the head camera alone
 for the other tasks. Environment variables: `TACTILE=none|frozen|trainable`, `TACTILE_STRIDE`,
-`TACTILE_STEPS`, `VIDEO_STRIDE`, `VIDEO_LATENT_FRAMES`, `CHUNK_SIZE`, `BATCH_SIZE`, `STEPS`, `MODE=full|lora`.
+`TACTILE_STEPS`, `TACTILE_HISTORY_STRIDE`, `TACTILE_HISTORY_STEPS`, `VIDEO_STRIDE`, `VIDEO_LATENT_FRAMES`, `CHUNK_SIZE`, `BATCH_SIZE`, `STEPS`, `MODE=full|lora`.
 Run names are `<task>_tac-<mode>` (e.g. `cosmos3_put_bottle_in_shelf_tac-none`); settings that differ from
 the defaults are appended. `RESUME=1` continues a run from its last checkpoint (`--dependency=afterany:<job>`). `SMOKE=1` runs short
 training checks. Runs log to Trackio, mirrored to wandb by `scripts/sync_wandb.py`.
